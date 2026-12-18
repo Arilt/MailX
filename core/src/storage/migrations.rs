@@ -509,6 +509,12 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         required_tables: &["message_deletions"],
         sql: include_str!("migrations/0075_deletion_trash_copy.sql"),
     },
+    Migration {
+        version: 76,
+        description: "local S/MIME certificates and encrypted private keys",
+        required_tables: &["smime_certificates"],
+        sql: include_str!("migrations/0076_smime_certificates.sql"),
+    },
 ];
 
 pub(crate) fn checksum(sql: &str) -> String {
