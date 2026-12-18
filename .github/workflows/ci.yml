@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   pull_request:
     # The defaults, plus a draft becoming ready, since drafts are not checked.
     types: [opened, synchronize, reopened, ready_for_review]
