@@ -12,8 +12,9 @@ on:
   push:
     tags: ["v*"]
   delete:
-  # Scheduled mirror sync disabled in this fork to avoid consuming Actions
-  # minutes; tags and manual dispatch still trigger it.
+  schedule:
+    # Every six hours, offset from the top of the hour and other mirrors.
+    - cron: "37 */6 * * *"
   workflow_dispatch:
 
 # Forced updates to the same refs must not race: a delete landing concurrently
