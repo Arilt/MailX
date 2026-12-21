@@ -8,7 +8,7 @@ use cms::enveloped_data::EncryptedContentInfo;
 use const_oid::ObjectIdentifier;
 use der::{
     asn1::{AnyRef, OctetString},
-    Decode, DecodeValue, Encode, Header, Reader, Sequence, Tag, TagNumber,
+    Decode, DecodeValue, Encode, FixedTag, Header, Reader, Tag, TagNumber, Tagged,
 };
 use hmac::{Hmac, Mac};
 use pkcs12::cert_type::CertBag;
@@ -133,7 +133,10 @@ fn bag_value_tlv(value: &[u8]) -> Result<&[u8], SmimeFailure> {
         return Ok(value);
     }
     let any = AnyRef::from_der(value).map_err(|_| SmimeFailure::CertificateInvalid)?;
-    if any.tag() != Tag::ContextSpecific(TagNumber::N0) {
+    let Tag::ContextSpecific { number, .. } = any.tag() else {
+        return Err(SmimeFailure::CertificateInvalid);
+    };
+    if number != TagNumber::N0 {
         return Err(SmimeFailure::CertificateInvalid);
     }
     Ok(any.value())
@@ -155,7 +158,9 @@ impl<'a> DecodeValue<'a> for EncryptedDataContent {
     }
 }
 
-impl Sequence<'_> for EncryptedDataContent {}
+impl FixedTag for EncryptedDataContent {
+    const TAG: Tag = Tag::Sequence;
+}
 
 /// Decrypts a PBES2-protected blob using `pkcs5`, avoiding hand-rolled KDF/CBC.
 fn decrypt_pbes2(info: &EncryptedContentInfo, password: &[u8]) -> Result<Vec<u8>, SmimeFailure> {

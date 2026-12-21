@@ -1,6 +1,6 @@
 //! S/MIME application service: import, selection, verification and in-memory
 //! decryption. No RPC returns private key bytes or its protection password.
-use der::EncodePem;
+use der::{Decode, Encode, EncodePem};
 
 use crate::secrets::SecretValue;
 use crate::smime::{
@@ -46,7 +46,7 @@ impl MailxCore {
             smime::cms::validate_trust_anchor(&certificate.leaf).map_err(error)?;
         }
         let now = smime::certificate::now();
-        if !certificate.is_valid_at(now) {
+        if !certificate.is_valid_at(&now) {
             return Err(error(SmimeFailure::CertificateExpired));
         }
         let leaf_der = certificate

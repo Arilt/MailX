@@ -3,16 +3,20 @@
 //! OpenSSL's `PKey` is gone, so the key material is modelled as an explicit
 //! enum. Only the algorithms S/MIME actually needs are supported: RSA for
 //! transport encryption and signatures, and ECDSA over P-256/P-384 for
-//! signatures. Every variant keeps its secret bytes in a `Zeroizing` wrapper so
-//! they are wiped when the key goes out of scope.
-use der::Encode;
+//! signatures.
+//!
+//! The concrete RSA/ECDSA key types from the `rsa`/`ecdsa` crates do not
+//! implement `Zeroize`/`DefaultIsZeroes`, so they cannot be wrapped in
+//! `zeroize::Zeroizing`. They do zeroize their own secret scalar material on
+//! drop (via the underlying bigint/elliptic-curve types), which is why the
+//! wrapper is intentionally omitted here.
+use pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use sha2::{Sha256, Sha384, Sha512};
-use signature::Signer;
+use signature::{Keypair, SignatureEncoding, Signer};
 use spki::{
-    AlgorithmIdentifierOwned, DynSignatureAlgorithmIdentifier, SignatureAlgorithmIdentifier,
+    AlgorithmIdentifierOwned, DynSignatureAlgorithmIdentifier, EncodePublicKey,
 };
-use zeroize::Zeroizing;
 
 /// Digests usable for CMS message digests and signatures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,9 +48,9 @@ impl DigestAlgorithm {
 /// A parsed private key.
 #[derive(Clone)]
 pub(crate) enum SmimePrivateKey {
-    Rsa(Zeroizing<RsaPrivateKey>),
-    EcdsaP256(Zeroizing<ecdsa::SigningKey<p256::NistP256>>),
-    EcdsaP384(Zeroizing<ecdsa::SigningKey<p384::NistP384>>),
+    Rsa(RsaPrivateKey),
+    EcdsaP256(ecdsa::SigningKey<p256::NistP256>),
+    EcdsaP384(ecdsa::SigningKey<p384::NistP384>),
 }
 
 /// Reasons a private key could not be parsed.
@@ -62,8 +66,8 @@ impl SmimePrivateKey {
     /// Parses a PKCS#8 `PrivateKeyInfo` document.
     pub(crate) fn from_pkcs8(document: &pkcs8::PrivateKeyInfo<'_>) -> Result<Self, KeyError> {
         match document.algorithm.oid {
-            const_oid::db::rfc5912::RSA_ENCRYPTION => RsaPrivateKey::try_from(document)
-                .map(|key| Self::Rsa(Zeroizing::new(key)))
+            const_oid::db::rfc5912::RSA_ENCRYPTION => RsaPrivateKey::try_from(document.clone())
+                .map(Self::Rsa)
                 .map_err(|_| KeyError::Malformed),
             const_oid::db::rfc5912::ID_EC_PUBLIC_KEY => {
                 let curve = document
@@ -72,13 +76,13 @@ impl SmimePrivateKey {
                     .map_err(|_| KeyError::Malformed)?;
                 match curve {
                     const_oid::db::rfc5912::SECP_256_R_1 => {
-                        ecdsa::SigningKey::try_from(document)
-                            .map(|key| Self::EcdsaP256(Zeroizing::new(key)))
+                        ecdsa::SigningKey::try_from(document.clone())
+                            .map(Self::EcdsaP256)
                             .map_err(|_| KeyError::Malformed)
                     }
                     const_oid::db::rfc5912::SECP_384_R_1 => {
-                        ecdsa::SigningKey::try_from(document)
-                            .map(|key| Self::EcdsaP384(Zeroizing::new(key)))
+                        ecdsa::SigningKey::try_from(document.clone())
+                            .map(Self::EcdsaP384)
                             .map_err(|_| KeyError::Malformed)
                     }
                     _ => Err(KeyError::Unsupported),
@@ -91,9 +95,9 @@ impl SmimePrivateKey {
     /// Serializes the key as an unencrypted PKCS#8 document.
     pub(crate) fn to_pkcs8(&self) -> Result<Vec<u8>, KeyError> {
         let document = match self {
-            Self::Rsa(key) => pkcs8::EncodePrivateKey::to_pkcs8_der(key.as_ref()),
-            Self::EcdsaP256(key) => pkcs8::EncodePrivateKey::to_pkcs8_der(key.as_ref()),
-            Self::EcdsaP384(key) => pkcs8::EncodePrivateKey::to_pkcs8_der(key.as_ref()),
+            Self::Rsa(key) => key.to_pkcs8_der(),
+            Self::EcdsaP256(key) => key.to_pkcs8_der(),
+            Self::EcdsaP384(key) => key.to_pkcs8_der(),
         };
         document
             .map(|document| document.as_bytes().to_vec())
@@ -105,9 +109,8 @@ impl SmimePrivateKey {
     /// Comparing these encodings proves that a private key belongs to a
     /// certificate without depending on a concrete key type.
     pub(crate) fn public_key_der(&self) -> Result<Vec<u8>, KeyError> {
-        use spki::EncodePublicKey;
         let document = match self {
-            Self::Rsa(key) => RsaPublicKey::from(key.as_ref()).to_public_key_der(),
+            Self::Rsa(key) => RsaPublicKey::from(key).to_public_key_der(),
             Self::EcdsaP256(key) => key.verifying_key().to_public_key_der(),
             Self::EcdsaP384(key) => key.verifying_key().to_public_key_der(),
         };
@@ -129,8 +132,6 @@ pub(crate) struct SmimeSignature(pub(crate) Vec<u8>);
 /// The `cms` builder is generic over the key type, so RSA and ECDSA cannot be
 /// passed to it side by side. This wrapper owns the concrete signing key and
 /// implements the `signature` traits once, dispatching to the right algorithm.
-/// Owning the key (rather than borrowing a temporary) is required because the
-/// RSA signing key is constructed from the parsed private key on the fly.
 pub(crate) enum SmimeSigner {
     RsaSha256(rsa::pkcs1v15::SigningKey<Sha256>),
     RsaSha384(rsa::pkcs1v15::SigningKey<Sha384>),
@@ -144,26 +145,16 @@ impl SmimeSigner {
     pub(crate) fn new(key: &SmimePrivateKey, digest: DigestAlgorithm) -> Option<Self> {
         match (key, digest) {
             (SmimePrivateKey::Rsa(key), DigestAlgorithm::Sha256) => {
-                Some(Self::RsaSha256(rsa::pkcs1v15::SigningKey::new(
-                    key.as_ref().clone(),
-                )))
+                Some(Self::RsaSha256(rsa::pkcs1v15::SigningKey::new(key.clone())))
             }
             (SmimePrivateKey::Rsa(key), DigestAlgorithm::Sha384) => {
-                Some(Self::RsaSha384(rsa::pkcs1v15::SigningKey::new(
-                    key.as_ref().clone(),
-                )))
+                Some(Self::RsaSha384(rsa::pkcs1v15::SigningKey::new(key.clone())))
             }
             (SmimePrivateKey::Rsa(key), DigestAlgorithm::Sha512) => {
-                Some(Self::RsaSha512(rsa::pkcs1v15::SigningKey::new(
-                    key.as_ref().clone(),
-                )))
+                Some(Self::RsaSha512(rsa::pkcs1v15::SigningKey::new(key.clone())))
             }
-            (SmimePrivateKey::EcdsaP256(key), _) => {
-                Some(Self::EcdsaP256(key.as_ref().clone()))
-            }
-            (SmimePrivateKey::EcdsaP384(key), _) => {
-                Some(Self::EcdsaP384(key.as_ref().clone()))
-            }
+            (SmimePrivateKey::EcdsaP256(key), _) => Some(Self::EcdsaP256(key.clone())),
+            (SmimePrivateKey::EcdsaP384(key), _) => Some(Self::EcdsaP384(key.clone())),
         }
     }
 }
@@ -178,19 +169,19 @@ pub(crate) enum SmimeVerifyingKey {
     EcdsaP384(p384::ecdsa::VerifyingKey),
 }
 
-impl signature::Keypair for SmimeSigner {
+impl Keypair for SmimeSigner {
     type VerifyingKey = SmimeVerifyingKey;
 
     fn verifying_key(&self) -> Self::VerifyingKey {
         match self {
             Self::RsaSha256(key) => SmimeVerifyingKey::RsaSha256(
-                <rsa::pkcs1v15::SigningKey<Sha256> as signature::Keypair>::verifying_key(key),
+                <rsa::pkcs1v15::SigningKey<Sha256> as Keypair>::verifying_key(key),
             ),
             Self::RsaSha384(key) => SmimeVerifyingKey::RsaSha384(
-                <rsa::pkcs1v15::SigningKey<Sha384> as signature::Keypair>::verifying_key(key),
+                <rsa::pkcs1v15::SigningKey<Sha384> as Keypair>::verifying_key(key),
             ),
             Self::RsaSha512(key) => SmimeVerifyingKey::RsaSha512(
-                <rsa::pkcs1v15::SigningKey<Sha512> as signature::Keypair>::verifying_key(key),
+                <rsa::pkcs1v15::SigningKey<Sha512> as Keypair>::verifying_key(key),
             ),
             Self::EcdsaP256(key) => SmimeVerifyingKey::EcdsaP256(key.verifying_key().clone()),
             Self::EcdsaP384(key) => SmimeVerifyingKey::EcdsaP384(key.verifying_key().clone()),
@@ -204,8 +195,14 @@ impl Signer<SmimeSignature> for SmimeSigner {
             Self::RsaSha256(key) => key.try_sign(message)?.to_vec(),
             Self::RsaSha384(key) => key.try_sign(message)?.to_vec(),
             Self::RsaSha512(key) => key.try_sign(message)?.to_vec(),
-            Self::EcdsaP256(key) => key.try_sign(message)?.to_bytes().to_vec(),
-            Self::EcdsaP384(key) => key.try_sign(message)?.to_bytes().to_vec(),
+            Self::EcdsaP256(key) => {
+                let sig: p256::ecdsa::Signature = key.try_sign(message)?;
+                sig.to_bytes().to_vec()
+            }
+            Self::EcdsaP384(key) => {
+                let sig: p384::ecdsa::Signature = key.try_sign(message)?;
+                sig.to_bytes().to_vec()
+            }
         };
         Ok(SmimeSignature(bytes))
     }
@@ -222,15 +219,15 @@ impl DynSignatureAlgorithmIdentifier for SmimeSigner {
         Ok(match self {
             Self::RsaSha256(_) => AlgorithmIdentifierOwned {
                 oid: const_oid::db::rfc5912::SHA_256_WITH_RSA_ENCRYPTION,
-                parameters: Some(der::Any::encode_from(&der::Null::new()?)?.into()),
+                parameters: Some(der::Any::null()),
             },
             Self::RsaSha384(_) => AlgorithmIdentifierOwned {
                 oid: const_oid::db::rfc5912::SHA_384_WITH_RSA_ENCRYPTION,
-                parameters: Some(der::Any::encode_from(&der::Null::new()?)?.into()),
+                parameters: Some(der::Any::null()),
             },
             Self::RsaSha512(_) => AlgorithmIdentifierOwned {
                 oid: const_oid::db::rfc5912::SHA_512_WITH_RSA_ENCRYPTION,
-                parameters: Some(der::Any::encode_from(&der::Null::new()?)?.into()),
+                parameters: Some(der::Any::null()),
             },
             Self::EcdsaP256(_) => AlgorithmIdentifierOwned {
                 oid: const_oid::db::rfc5912::ECDSA_WITH_SHA_256,
@@ -268,9 +265,3 @@ pub(crate) fn signature_algorithm_oid(
         SmimePrivateKey::EcdsaP384(_) => const_oid::db::rfc5912::ECDSA_WITH_SHA_384,
     }
 }
-
-// Keeps the unused-import lint quiet while the trait is only referenced
-// through the blanket implementations above.
-const _: () = {
-    fn _assert<T: SignatureAlgorithmIdentifier>() {}
-};

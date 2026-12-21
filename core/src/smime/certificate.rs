@@ -5,7 +5,8 @@
 //! desktop, mobile and server builds keep the zero-native-toolchain boundary
 //! described in `docs/architecture/openpgp.md`.
 use base64::{Engine, engine::general_purpose::STANDARD};
-use der::Decode;
+use der::asn1::Utf8StringRef;
+use der::{Decode, Encode};
 use x509_cert::Certificate;
 use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::{ExtendedKeyUsage, KeyUsage};
@@ -57,7 +58,7 @@ impl LoadedCertificate {
         trust_ca: bool,
         imported_at: &str,
     ) -> SmimeCertificateInfo {
-        let valid = self.is_valid_at(now());
+        let valid = self.is_valid_at(&now());
         let emails = self.email_addresses();
         let can_sign = valid
             && emails.iter().any(|address| address.contains('@'))
@@ -84,13 +85,13 @@ impl LoadedCertificate {
         }
     }
 
-    pub fn is_valid_at(&self, moment: chrono::DateTime<chrono::Utc>) -> bool {
-        not_before(&self.leaf) <= moment && moment <= not_after(&self.leaf)
+    pub fn is_valid_at(&self, moment: &chrono::DateTime<chrono::Utc>) -> bool {
+        not_before(&self.leaf) <= *moment && *moment <= not_after(&self.leaf)
     }
 
     /// True when the certificate is expired or not yet valid at `moment`.
-    pub fn is_expired_at(&self, moment: chrono::DateTime<chrono::Utc>) -> bool {
-        not_before(&self.leaf) > moment || moment > not_after(&self.leaf)
+    pub fn is_expired_at(&self, moment: &chrono::DateTime<chrono::Utc>) -> bool {
+        not_before(&self.leaf) > *moment || *moment > not_after(&self.leaf)
     }
 
     fn key_usage_allows(&self, encryption: bool) -> bool {
@@ -174,8 +175,10 @@ fn common_names(name: &x509_cert::name::Name) -> Vec<String> {
     for rdn in name.0.iter() {
         for attribute in rdn.0.iter() {
             if attribute.oid == const_oid::db::rfc4519::COMMON_NAME {
-                if let Ok(value) = attribute.value.as_str() {
-                    values.push(value.to_owned());
+                if let Ok(value) = der::AnyRef::from(&attribute.value)
+                    .decode_as::<Utf8StringRef<'_>>()
+                {
+                    values.push(value.as_str().to_owned());
                 }
             }
         }
@@ -191,7 +194,10 @@ pub(crate) fn name_string(name: &x509_cert::name::Name) -> String {
             rdn.0
                 .iter()
                 .map(|attribute| {
-                    let value = attribute.value.as_str().unwrap_or("<binary>").to_owned();
+                    let value = der::AnyRef::from(&attribute.value)
+                        .decode_as::<Utf8StringRef<'_>>()
+                        .map(|value| value.as_str().to_owned())
+                        .unwrap_or_else(|_| "<binary>".to_owned());
                     format!("{}={}", attribute.oid, value)
                 })
                 .collect::<Vec<_>>()
@@ -235,12 +241,12 @@ pub(crate) fn parse_pem_chain(bytes: &[u8]) -> Result<Vec<Certificate>, SmimeFai
 }
 
 /// Parses a PKCS#8 private key document, optionally decrypting it.
-fn parse_private_key(bytes: &[u8], password: &str) -> Result<SmimePrivateKey, SmimeFailure> {
+fn parse_private_key(bytes: &[u8], password: &[u8]) -> Result<SmimePrivateKey, SmimeFailure> {
     // An encrypted PKCS#8 document is wrapped in an `EncryptedPrivateKeyInfo`
     // and must be decrypted before the inner `PrivateKeyInfo` can be read.
     if let Ok(encrypted) = pkcs8::EncryptedPrivateKeyInfo::try_from(bytes) {
         let document = encrypted
-            .decrypt(password.as_bytes())
+            .decrypt(password)
             .map_err(|_| SmimeFailure::WrongPassword)?;
         let info = pkcs8::PrivateKeyInfo::try_from(document.as_bytes())
             .map_err(|_| SmimeFailure::CertificateInvalid)?;

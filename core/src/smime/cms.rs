@@ -3,18 +3,22 @@
 //! The `cms` crate provides the ASN.1 structures plus builders for
 //! `SignedData` and `EnvelopedData`. Verification and decryption are
 //! implemented here because the crate only offers the producing side.
+use cbc::Decryptor as CbcDecryptor;
 use cms::builder::{
     ContentEncryptionAlgorithm, EnvelopedDataBuilder, KeyEncryptionInfo,
     KeyTransRecipientInfoBuilder, SignedDataBuilder, SignerInfoBuilder,
 };
-use cms::cert::CertificateChoices;
+use cms::cert::{CertificateChoices, IssuerAndSerialNumber};
 use cms::content_info::ContentInfo;
 use cms::enveloped_data::{
     EnvelopedData, KeyTransRecipientInfo, RecipientIdentifier, RecipientInfo,
 };
 use cms::signed_data::{EncapsulatedContentInfo, SignedData, SignerIdentifier, SignerInfo};
+use der::asn1::AnyRef;
 use der::{Decode, Encode};
 use sha2::{Digest, Sha256, Sha384, Sha512};
+use signature::Verifier;
+use spki::{AlgorithmIdentifierOwned, DecodePublicKey};
 use x509_cert::Certificate;
 
 use super::certificate::{LoadedCertificate, fingerprint, name_string};
@@ -119,39 +123,39 @@ pub(crate) fn sign_detached(
         econtent_type: const_oid::db::rfc5911::ID_DATA,
         econtent: None,
     };
-    let signer_identifier = SignerIdentifier::IssuerAndSerialNumber(
-        x509_cert::name::IssuerAndSerialNumber {
-            issuer: identity.leaf.tbs_certificate.issuer.clone(),
-            serial_number: identity.leaf.tbs_certificate.serial_number.clone(),
-        },
-    );
+    let signer_identifier = SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
+        issuer: identity.leaf.tbs_certificate.issuer.clone(),
+        serial_number: identity.leaf.tbs_certificate.serial_number.clone(),
+    });
+    let digest_algorithm = AlgorithmIdentifierOwned {
+        oid: digest.oid(),
+        parameters: None,
+    };
     // The signer is owned locally so the builder can borrow it for the whole
     // signing operation. RSA keys are materialised here from the parsed key.
     let signer = SmimeSigner::new(key, digest).ok_or(SmimeFailure::UnsupportedAlgorithm)?;
     let signer_info = SignerInfoBuilder::new(
         &signer,
         signer_identifier,
-        der::asn1::AlgorithmIdentifierOwned {
-            oid: digest.oid(),
-            parameters: None,
-        },
+        digest_algorithm.clone(),
         &eci,
         Some(&message_digest),
     )
     .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?;
     let mut signed = SignedDataBuilder::new(&eci);
     signed
-        .add_digest_algorithm(der::asn1::AlgorithmIdentifierOwned {
-            oid: digest.oid(),
-            parameters: None,
-        })
+        .add_digest_algorithm(digest_algorithm)
         .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?;
     signed
         .add_certificate(CertificateChoices::Certificate(identity.leaf.clone()))
         .map_err(|_| SmimeFailure::CertificateInvalid)?;
-    for certificate in identity.chain.iter().chain(chain.iter()) {
-        let parsed = Certificate::from_der(certificate)
+    for certificate in &identity.chain {
+        signed
+            .add_certificate(CertificateChoices::Certificate(certificate.clone()))
             .map_err(|_| SmimeFailure::CertificateInvalid)?;
+    }
+    for bytes in chain {
+        let parsed = Certificate::from_der(bytes).map_err(|_| SmimeFailure::CertificateInvalid)?;
         signed
             .add_certificate(CertificateChoices::Certificate(parsed))
             .map_err(|_| SmimeFailure::CertificateInvalid)?;
@@ -187,7 +191,7 @@ pub(crate) fn verify_detached(
         return SmimeSignatureStatus::Invalid;
     };
     // A SignedData without a SignerInfo has no signature to verify.
-    let Some(signer_info) = signed.signer_infos.0.first().cloned() else {
+    let Some(signer_info) = signed.signer_infos.0.get(0).cloned() else {
         return SmimeSignatureStatus::Invalid;
     };
     let addresses = email_addresses(&signer);
@@ -212,8 +216,9 @@ pub(crate) fn verify_detached(
     {
         return SmimeSignatureStatus::InvalidPurpose { signer: info };
     }
-    let now = super::certificate::now();
-    if super::certificate::is_expired_at(&signer, now) {
+    let not_after = super::certificate::not_after(&signer);
+    let not_before = super::certificate::not_before(&signer);
+    if now < not_before || now > not_after {
         return SmimeSignatureStatus::Expired { signer: info };
     }
     let intermediates: Vec<Certificate> = embedded
@@ -230,7 +235,7 @@ pub(crate) fn verify_detached(
 
 /// Returns the certificates embedded in a `SignedData` object.
 fn embedded_certificates(signed: &SignedData) -> Vec<Certificate> {
-    let Some(certificates) = signed.certs.as_ref() else {
+    let Some(certificates) = signed.certificates.as_ref() else {
         return Vec::new();
     };
     certificates
@@ -245,7 +250,7 @@ fn embedded_certificates(signed: &SignedData) -> Vec<Certificate> {
 
 /// Finds the certificate that produced the signature.
 fn signer_certificate(signed: &SignedData, embedded: &[Certificate]) -> Option<Certificate> {
-    let signer_info = signed.signer_infos.0.first()?;
+    let signer_info = signed.signer_infos.0.get(0)?;
     let SignerIdentifier::IssuerAndSerialNumber(identifier) = &signer_info.sid else {
         return None;
     };
@@ -291,44 +296,60 @@ fn verify_raw(
     message: &[u8],
     signature: &[u8],
 ) -> bool {
-    use signature::Verifier;
-    use spki::DecodePublicKey;
     let spki_der = public_key.to_der().unwrap_or_default();
     match public_key.algorithm.oid {
         const_oid::db::rfc5912::RSA_ENCRYPTION => {
             let Ok(key) = rsa::RsaPublicKey::from_public_key_der(&spki_der) else {
                 return false;
             };
+            // `Verifier` is implemented for the concrete PKCS#1 v1.5 signature
+            // type, so decode the raw bytes into it first.
+            let Ok(sig) = rsa::pkcs1v15::Signature::try_from(signature) else {
+                return false;
+            };
             match digest {
                 DigestAlgorithm::Sha256 => rsa::pkcs1v15::VerifyingKey::<Sha256>::new(key)
-                    .verify(message, signature)
+                    .verify(message, &sig)
                     .is_ok(),
                 DigestAlgorithm::Sha384 => rsa::pkcs1v15::VerifyingKey::<Sha384>::new(key)
-                    .verify(message, signature)
+                    .verify(message, &sig)
                     .is_ok(),
                 DigestAlgorithm::Sha512 => rsa::pkcs1v15::VerifyingKey::<Sha512>::new(key)
-                    .verify(message, signature)
+                    .verify(message, &sig)
                     .is_ok(),
             }
         }
         const_oid::db::rfc5912::ID_EC_PUBLIC_KEY => {
             // ECDSA verifying keys are curve-generic; dispatch on the named
-            // curve from the AlgorithmIdentifier parameters.
-            let Ok(curve) = public_key.algorithm.parameters_oid() else {
-                return false;
-            };
-            if curve == const_oid::db::rfc5912::SECP_256_R_1 {
-                let Ok(key) = p256::ecdsa::VerifyingKey::from_public_key_der(&spki_der) else {
-                    return false;
-                };
-                key.verify(message, signature).is_ok()
-            } else if curve == const_oid::db::rfc5912::SECP_384_R_1 {
-                let Ok(key) = p384::ecdsa::VerifyingKey::from_public_key_der(&spki_der) else {
-                    return false;
-                };
-                key.verify(message, signature).is_ok()
-            } else {
-                false
+            // curve from the AlgorithmIdentifier parameters. `parameters_oid`
+            // is only available on the borrowed `AlgorithmIdentifierRef`, so
+            // convert the owned form to its reference view first.
+            let params = public_key.algorithm.parameters.as_ref();
+            let curve = params.and_then(|any| {
+                AnyRef::from(any)
+                    .decode_as::<const_oid::ObjectIdentifier>()
+                    .ok()
+            });
+            match curve {
+                Some(c) if c == const_oid::db::rfc5912::SECP_256_R_1 => {
+                    let Ok(key) = p256::ecdsa::VerifyingKey::from_public_key_der(&spki_der) else {
+                        return false;
+                    };
+                    let Ok(sig) = p256::ecdsa::Signature::from_der(signature) else {
+                        return false;
+                    };
+                    key.verify(message, &sig).is_ok()
+                }
+                Some(c) if c == const_oid::db::rfc5912::SECP_384_R_1 => {
+                    let Ok(key) = p384::ecdsa::VerifyingKey::from_public_key_der(&spki_der) else {
+                        return false;
+                    };
+                    let Ok(sig) = p384::ecdsa::Signature::from_der(signature) else {
+                        return false;
+                    };
+                    key.verify(message, &sig).is_ok()
+                }
+                _ => false,
             }
         }
         _ => false,
@@ -356,16 +377,17 @@ fn digest_name(oid: &const_oid::ObjectIdentifier) -> String {
 /// Reads the signing time from the signed attributes.
 fn signing_time(signer_info: &SignerInfo) -> Option<String> {
     let attributes = signer_info.signed_attrs.as_ref()?;
-    for attribute in attributes {
+    for attribute in attributes.iter() {
         if attribute.oid != const_oid::db::rfc5911::ID_SIGNING_TIME {
             continue;
         }
         for value in attribute.values.iter() {
-            if let der::AnyValue::UtcTime(time) = value {
-                return Some(time.to_string());
+            let any = AnyRef::from(value);
+            if let Ok(time) = any.decode_as::<der::asn1::UtcTime>() {
+                return Some(time.to_date_time().to_string());
             }
-            if let der::AnyValue::GeneralTime(time) = value {
-                return Some(time.to_string());
+            if let Ok(time) = any.decode_as::<der::asn1::GeneralizedTime>() {
+                return Some(time.to_date_time().to_string());
             }
         }
     }
@@ -428,7 +450,9 @@ fn chain_trusts(
 /// Verifies that `certificate` carries a valid signature from `issuer`.
 fn is_signed_by(certificate: &Certificate, issuer: &Certificate) -> bool {
     let message = certificate.tbs_certificate.to_der().unwrap_or_default();
-    let signature = certificate.signature.as_bytes();
+    let Some(signature) = certificate.signature.as_bytes() else {
+        return false;
+    };
     let public_key = &issuer.tbs_certificate.subject_public_key_info;
     let digest = match certificate.signature_algorithm.oid {
         const_oid::db::rfc5912::SHA_256_WITH_RSA_ENCRYPTION => DigestAlgorithm::Sha256,
@@ -557,7 +581,10 @@ fn recover_content_key(
             continue;
         }
         let encrypted = enc_key.as_bytes();
-        let decrypted = private.decrypt(&rsa::Pkcs1v15Encrypt, encrypted).ok()?;
+        use rsa::traits::Decryptor;
+        let decrypted = rsa::pkcs1v15::DecryptingKey::new(private.clone())
+            .decrypt(encrypted)
+            .ok()?;
         return Some(decrypted);
     }
     None
@@ -567,16 +594,19 @@ fn recover_content_key(
 fn aes_cbc_decrypt(key: &[u8], iv: &[u8], body: &[u8]) -> Option<Vec<u8>> {
     use aes::cipher::block_padding::Pkcs7;
     use aes::cipher::{BlockDecryptMut, KeyIvInit};
-    let decryptor = match key.len() {
-        16 => aes::Aes128Cbc::new_from_slices(key, iv).ok(),
-        24 => aes::Aes192Cbc::new_from_slices(key, iv).ok(),
-        32 => aes::Aes256Cbc::new_from_slices(key, iv).ok(),
-        _ => None,
-    }?;
-    decryptor
-        .decrypt_padded_mut::<Pkcs7>(body)
-        .ok()
-        .map(|plaintext| plaintext.to_vec())
+    let plaintext = match key.len() {
+        16 => CbcDecryptor::<aes::Aes128>::new_from_slices(key, iv)
+            .ok()?
+            .decrypt_padded_vec_mut::<Pkcs7>(body),
+        24 => CbcDecryptor::<aes::Aes192>::new_from_slices(key, iv)
+            .ok()?
+            .decrypt_padded_vec_mut::<Pkcs7>(body),
+        32 => CbcDecryptor::<aes::Aes256>::new_from_slices(key, iv)
+            .ok()?
+            .decrypt_padded_vec_mut::<Pkcs7>(body),
+        _ => return None,
+    };
+    plaintext.ok()
 }
 
 /// Trust anchors for import validation. Chain verification still checks time
