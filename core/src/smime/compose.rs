@@ -13,7 +13,7 @@ pub(crate) struct SignerMaterial {
 }
 
 impl SignerMaterial {
-    pub fn unlocked(&self) -> Result<PKeyAlias, SmimeFailure> {
+    pub fn unlocked(&self) -> Result<UnlockedIdentity, SmimeFailure> {
         let key = super::certificate::unseal_private_key(
             &self.encrypted_key,
             self.protection_password.expose_secret(),
@@ -21,11 +21,10 @@ impl SignerMaterial {
         let mut identity = self.identity.clone();
         identity.private_key = Some(key);
         identity.check_private_key()?;
-        Ok(PKeyAlias(identity))
+        Ok(UnlockedIdentity(identity))
     }
 }
-
-pub(crate) struct PKeyAlias(pub(crate) LoadedCertificate);
+pub(crate) struct UnlockedIdentity(pub(crate) LoadedCertificate);
 
 pub(crate) struct RecipientMaterial {
     pub certificate: LoadedCertificate,

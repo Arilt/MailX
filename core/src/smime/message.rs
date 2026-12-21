@@ -1,9 +1,9 @@
 //! Detect, verify and decrypt a received RFC 5751 message. Failures are data,
 //! not process errors: callers keep the original cached message readable.
 use base64::{Engine, engine::general_purpose::STANDARD};
-use openssl::pkey::PKey;
 
 use super::certificate::LoadedCertificate;
+use super::key::SmimePrivateKey;
 use super::types::{
     SmimeDecryptedAttachment, SmimeDecryptedMessage, SmimeFailure, SmimeMessageResult,
     SmimeSignatureStatus,
@@ -12,7 +12,7 @@ use super::{cms, mime};
 
 pub(crate) fn verify(
     raw: &[u8],
-    trust: &openssl::x509::store::X509Store,
+    trust: &cms::TrustStore,
 ) -> Result<SmimeMessageResult, SmimeFailure> {
     let Some(part) = mime::find_protected(raw)? else {
         return Ok(SmimeMessageResult::NotSmime);
@@ -32,8 +32,8 @@ pub(crate) fn verify(
 
 pub(crate) fn decrypt(
     raw: &[u8],
-    identities: &[(LoadedCertificate, PKey<openssl::pkey::Private>)],
-    trust: &openssl::x509::store::X509Store,
+    identities: &[(LoadedCertificate, SmimePrivateKey)],
+    trust: &cms::TrustStore,
 ) -> Result<SmimeMessageResult, SmimeFailure> {
     let Some(part) = mime::find_protected(raw)? else {
         return Ok(SmimeMessageResult::NotSmime);

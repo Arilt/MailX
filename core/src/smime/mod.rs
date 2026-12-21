@@ -3,8 +3,10 @@
 pub(crate) mod certificate;
 pub(crate) mod cms;
 pub(crate) mod compose;
+pub(crate) mod key;
 mod message;
 pub(crate) mod mime;
+pub(crate) mod pfx;
 #[cfg(test)]
 mod tests;
 pub mod types;

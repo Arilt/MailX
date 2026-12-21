@@ -98,7 +98,7 @@ impl AccountService {
         {
             return Err(AppError::new(ErrorCode::SmimeCertificateInvalid));
         }
-        let now = openssl::asn1::Asn1Time::days_from_now(0).unwrap();
+        let now = crate::smime::certificate::now();
         if !certificate.is_valid_at(&now) {
             return Err(AppError::new(ErrorCode::SmimeCertificateInvalid));
         }
@@ -150,7 +150,7 @@ impl AccountService {
         recipients: &[String],
     ) -> Result<SmimeComposeStatus, AppError> {
         let address = normalized(sender_address);
-        let now = openssl::asn1::Asn1Time::days_from_now(0).unwrap();
+        let now = crate::smime::certificate::now();
         let rows = self.storage.smime_list()?;
         let sender_identity_id = rows
             .iter()

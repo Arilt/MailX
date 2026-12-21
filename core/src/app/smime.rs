@@ -1,5 +1,7 @@
 //! S/MIME application service: import, selection, verification and in-memory
 //! decryption. No RPC returns private key bytes or its protection password.
+use der::EncodePem;
+
 use crate::secrets::SecretValue;
 use crate::smime::{
     self, ImportSmimeCertificateRequest, SmimeCertificate, SmimeCertificateInfo,
@@ -7,7 +9,6 @@ use crate::smime::{
 };
 use crate::storage::smime::SmimeCertificateRow;
 use crate::{AppError, ErrorCode, MailxCore};
-use openssl::x509::X509;
 
 fn error(failure: SmimeFailure) -> AppError {
     let code = match failure {
@@ -44,8 +45,8 @@ impl MailxCore {
         if source.trust_ca {
             smime::cms::validate_trust_anchor(&certificate.leaf).map_err(error)?;
         }
-        let now = openssl::asn1::Asn1Time::days_from_now(0).unwrap();
-        if !certificate.is_valid_at(&now) {
+        let now = smime::certificate::now();
+        if !certificate.is_valid_at(now) {
             return Err(error(SmimeFailure::CertificateExpired));
         }
         let leaf_der = certificate
@@ -117,7 +118,7 @@ impl MailxCore {
         let chain = std::iter::once(&row.leaf_der)
             .chain(row.chain_der.iter())
             .map(|der| {
-                X509::from_der(der)
+                x509_cert::Certificate::from_der(der)
                     .and_then(|certificate| certificate.to_pem())
                     .map_err(|_| error(SmimeFailure::CertificateInvalid))
             })

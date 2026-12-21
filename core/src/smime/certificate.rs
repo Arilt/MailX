@@ -1,19 +1,17 @@
 //! X.509 certificate and private-key loading. Private keys never leave this
 //! module except as an encrypted PKCS#8 blob handed to the storage layer.
-use std::cmp::Ordering;
-
+//!
+//! Certificates are parsed with the pure Rust `x509-cert` crate, so the
+//! desktop, mobile and server builds keep the zero-native-toolchain boundary
+//! described in `docs/architecture/openpgp.md`.
 use base64::{Engine, engine::general_purpose::STANDARD};
-use openssl::{
-    cms::CmsContentInfo,
-    hash::MessageDigest,
-    nid::Nid,
-    pkcs12::Pkcs12,
-    pkey::{PKey, Private},
-    symm::Cipher,
-    x509::{X509, X509ExtendedKeyUsage, X509KeyUsage, X509NameRef},
-};
+use der::Decode;
+use x509_cert::Certificate;
+use x509_cert::ext::pkix::name::GeneralName;
+use x509_cert::ext::pkix::{ExtendedKeyUsage, KeyUsage};
 use zeroize::Zeroizing;
 
+use super::key::{KeyError, SmimePrivateKey};
 use super::types::{
     MAX_SMIME_CERT_CHAIN, MAX_SMIME_IMPORT_BYTES, SmimeCertificateInfo, SmimeCredentialFormat,
     SmimeFailure, SmimeKeySource,
@@ -21,9 +19,34 @@ use super::types::{
 
 #[derive(Clone)]
 pub(crate) struct LoadedCertificate {
-    pub leaf: X509,
-    pub chain: Vec<X509>,
-    pub private_key: Option<PKey<Private>>,
+    pub leaf: Certificate,
+    pub chain: Vec<Certificate>,
+    pub private_key: Option<SmimePrivateKey>,
+}
+
+/// The instant used for validity checks.
+pub(crate) fn now() -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now()
+}
+
+fn certificate_time(certificate: &Certificate, before: bool) -> chrono::DateTime<chrono::Utc> {
+    let validity = &certificate.tbs_certificate.validity;
+    let time = if before {
+        validity.not_before
+    } else {
+        validity.not_after
+    };
+    let duration = time.to_unix_duration();
+    chrono::DateTime::from_timestamp(duration.as_secs() as i64, duration.subsec_nanos())
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH)
+}
+
+fn not_before(certificate: &Certificate) -> chrono::DateTime<chrono::Utc> {
+    certificate_time(certificate, true)
+}
+
+fn not_after(certificate: &Certificate) -> chrono::DateTime<chrono::Utc> {
+    certificate_time(certificate, false)
 }
 
 impl LoadedCertificate {
@@ -34,8 +57,7 @@ impl LoadedCertificate {
         trust_ca: bool,
         imported_at: &str,
     ) -> SmimeCertificateInfo {
-        let now = openssl::asn1::Asn1Time::days_from_now(0).expect("current ASN.1 time");
-        let valid = self.is_valid_at(&now);
+        let valid = self.is_valid_at(now());
         let emails = self.email_addresses();
         let can_sign = valid
             && emails.iter().any(|address| address.contains('@'))
@@ -49,10 +71,10 @@ impl LoadedCertificate {
             id: id.into(),
             name: name.into(),
             fingerprint_sha256: fingerprint(&self.leaf),
-            subject: name_string(self.leaf.subject_name()),
-            issuer: name_string(self.leaf.issuer_name()),
-            not_before: self.leaf.not_before().to_string(),
-            not_after: self.leaf.not_after().to_string(),
+            subject: name_string(&self.leaf.tbs_certificate.subject),
+            issuer: name_string(&self.leaf.tbs_certificate.issuer),
+            not_before: not_before(&self.leaf).to_rfc3339(),
+            not_after: not_after(&self.leaf).to_rfc3339(),
             email_addresses: emails,
             has_private_key: self.private_key.is_some(),
             trust_ca,
@@ -62,59 +84,39 @@ impl LoadedCertificate {
         }
     }
 
-    pub fn is_valid_at(&self, now: &openssl::asn1::Asn1TimeRef) -> bool {
-        matches!(
-            self.leaf.not_before().compare(now),
-            Ok(Ordering::Less | Ordering::Equal)
-        ) && matches!(
-            self.leaf.not_after().compare(now),
-            Ok(Ordering::Greater | Ordering::Equal)
-        )
+    pub fn is_valid_at(&self, moment: chrono::DateTime<chrono::Utc>) -> bool {
+        not_before(&self.leaf) <= moment && moment <= not_after(&self.leaf)
+    }
+
+    /// True when the certificate is expired or not yet valid at `moment`.
+    pub fn is_expired_at(&self, moment: chrono::DateTime<chrono::Utc>) -> bool {
+        not_before(&self.leaf) > moment || moment > not_after(&self.leaf)
     }
 
     fn key_usage_allows(&self, encryption: bool) -> bool {
-        let Some(usage) = self.leaf.key_usage() else {
+        let Ok(Some((_, usage))) = self.leaf.tbs_certificate.get::<KeyUsage>() else {
             return true;
         };
         if encryption {
-            usage.contains(X509KeyUsage::KEY_ENCIPHERMENT)
-                || usage.contains(X509KeyUsage::KEY_AGREEMENT)
+            usage.key_encipherment() || usage.key_agreement()
         } else {
-            usage.contains(X509KeyUsage::DIGITAL_SIGNATURE)
-                || usage.contains(X509KeyUsage::NON_REPUDIATION)
+            usage.digital_signature() || usage.non_repudiation()
         }
     }
 
     fn extended_usage_allows(&self) -> bool {
-        let Some(usage) = self.leaf.extended_key_usage() else {
+        let Ok(Some((_, usage))) = self.leaf.tbs_certificate.get::<ExtendedKeyUsage>() else {
             return true;
         };
-        usage.contains(X509ExtendedKeyUsage::SMIME)
-            || usage.contains(X509ExtendedKeyUsage::SSL_CLIENT)
-            || usage.is_empty()
+        usage
+            .0
+            .iter()
+            .any(|oid| *oid == const_oid::db::rfc5912::ID_KP_EMAIL_PROTECTION)
+            || usage.0.is_empty()
     }
 
     pub fn email_addresses(&self) -> Vec<String> {
-        let mut addresses = Vec::new();
-        if let Some(names) = self.leaf.subject_alt_names() {
-            for name in names.iter() {
-                if let Some(email) = name.email() {
-                    push_address(&mut addresses, email);
-                }
-            }
-        }
-        // Older S/MIME certificates put the mailbox in subject CN. Prefer SAN
-        // when present, but retain CN as a compatibility fallback.
-        if addresses.is_empty() {
-            for entry in self.leaf.subject_name().entries_by_nid(Nid::COMMONNAME) {
-                if let Ok(value) = entry.data().to_string() {
-                    push_address(&mut addresses, &value);
-                }
-            }
-        }
-        addresses.sort();
-        addresses.dedup();
-        addresses
+        email_addresses(&self.leaf)
     }
 
     pub fn check_private_key(&self) -> Result<(), SmimeFailure> {
@@ -122,16 +124,41 @@ impl LoadedCertificate {
             .private_key
             .as_ref()
             .ok_or(SmimeFailure::PrivateKeyMissing)?;
-        let public = self
-            .leaf
-            .public_key()
+        let expected = self.leaf.tbs_certificate.subject_public_key_info.to_der();
+        let actual = key
+            .public_key_der()
             .map_err(|_| SmimeFailure::CertificateInvalid)?;
-        if public.public_eq(key) {
+        if expected == actual {
             Ok(())
         } else {
             Err(SmimeFailure::PrivateKeyMismatch)
         }
     }
+}
+
+/// Returns the lowercase mailbox addresses named by a certificate, preferring
+/// the subjectAltName rfc822Name entries and falling back to subject CN.
+pub(crate) fn email_addresses(certificate: &Certificate) -> Vec<String> {
+    let mut addresses = Vec::new();
+    for (_, names) in certificate
+        .tbs_certificate
+        .filter::<x509_cert::ext::pkix::SubjectAltName>()
+        .flatten()
+    {
+        for name in names.0.iter() {
+            if let GeneralName::Rfc822Name(email) = name {
+                push_address(&mut addresses, email.as_str());
+            }
+        }
+    }
+    if addresses.is_empty() {
+        for common_name in common_names(&certificate.tbs_certificate.subject) {
+            push_address(&mut addresses, &common_name);
+        }
+    }
+    addresses.sort();
+    addresses.dedup();
+    addresses
 }
 
 fn push_address(addresses: &mut Vec<String>, value: &str) {
@@ -141,28 +168,47 @@ fn push_address(addresses: &mut Vec<String>, value: &str) {
     }
 }
 
-pub(crate) fn name_string(name: &X509NameRef) -> String {
-    name.entries()
-        .map(|entry| {
-            let value = entry
-                .data()
-                .to_string()
-                .unwrap_or_else(|_| "<binary>".into());
-            format!(
-                "{}={}",
-                entry.object().nid().long_name().unwrap_or("OID"),
-                value
-            )
+/// Returns the common name attributes of an X.501 name.
+fn common_names(name: &x509_cert::name::Name) -> Vec<String> {
+    let mut values = Vec::new();
+    for rdn in name.0.iter() {
+        for attribute in rdn.0.iter() {
+            if attribute.oid == const_oid::db::rfc4519::COMMON_NAME {
+                if let Ok(value) = attribute.value.as_str() {
+                    values.push(value.to_owned());
+                }
+            }
+        }
+    }
+    values
+}
+
+/// Renders an X.501 name as `OID=value` pairs joined by commas.
+pub(crate) fn name_string(name: &x509_cert::name::Name) -> String {
+    name.0
+        .iter()
+        .map(|rdn| {
+            rdn.0
+                .iter()
+                .map(|attribute| {
+                    let value = attribute.value.as_str().unwrap_or("<binary>").to_owned();
+                    format!("{}={}", attribute.oid, value)
+                })
+                .collect::<Vec<_>>()
+                .join("+")
         })
         .collect::<Vec<_>>()
         .join(",")
 }
 
-pub(crate) fn fingerprint(certificate: &X509) -> String {
-    certificate
-        .digest(MessageDigest::sha256())
-        .map(|bytes| bytes.iter().map(|byte| format!("{byte:02X}")).collect())
-        .unwrap_or_default()
+/// The SHA-256 fingerprint of a certificate, uppercase hex without separators.
+pub(crate) fn fingerprint(certificate: &Certificate) -> String {
+    use sha2::{Digest, Sha256};
+    let der = certificate.to_der().unwrap_or_default();
+    Sha256::digest(&der)
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect()
 }
 
 fn decode(value: &str) -> Result<Vec<u8>, SmimeFailure> {
@@ -172,6 +218,44 @@ fn decode(value: &str) -> Result<Vec<u8>, SmimeFailure> {
     STANDARD
         .decode(value.as_bytes())
         .map_err(|_| SmimeFailure::CertificateInvalid)
+}
+
+/// Parses one DER certificate.
+pub(crate) fn parse_certificate(der: &[u8]) -> Result<Certificate, SmimeFailure> {
+    Certificate::from_der(der).map_err(|_| SmimeFailure::CertificateInvalid)
+}
+
+/// Parses every PEM `CERTIFICATE` block in `bytes`.
+pub(crate) fn parse_pem_chain(bytes: &[u8]) -> Result<Vec<Certificate>, SmimeFailure> {
+    let chain = Certificate::load_pem_chain(bytes).map_err(|_| SmimeFailure::CertificateInvalid)?;
+    if chain.is_empty() {
+        return Err(SmimeFailure::CertificateInvalid);
+    }
+    Ok(chain)
+}
+
+/// Parses a PKCS#8 private key document, optionally decrypting it.
+fn parse_private_key(bytes: &[u8], password: &str) -> Result<SmimePrivateKey, SmimeFailure> {
+    // An encrypted PKCS#8 document is wrapped in an `EncryptedPrivateKeyInfo`
+    // and must be decrypted before the inner `PrivateKeyInfo` can be read.
+    if let Ok(encrypted) = pkcs8::EncryptedPrivateKeyInfo::try_from(bytes) {
+        let document = encrypted
+            .decrypt(password.as_bytes())
+            .map_err(|_| SmimeFailure::WrongPassword)?;
+        let info = pkcs8::PrivateKeyInfo::try_from(document.as_bytes())
+            .map_err(|_| SmimeFailure::CertificateInvalid)?;
+        return SmimePrivateKey::from_pkcs8(&info).map_err(map_key_error);
+    }
+    let info = pkcs8::PrivateKeyInfo::try_from(bytes)
+        .map_err(|_| SmimeFailure::CertificateInvalid)?;
+    SmimePrivateKey::from_pkcs8(&info).map_err(map_key_error)
+}
+
+fn map_key_error(error: KeyError) -> SmimeFailure {
+    match error {
+        KeyError::Unsupported => SmimeFailure::UnsupportedAlgorithm,
+        KeyError::Malformed => SmimeFailure::CertificateInvalid,
+    }
 }
 
 pub(crate) fn load(source: &SmimeKeySource) -> Result<LoadedCertificate, SmimeFailure> {
@@ -193,74 +277,36 @@ pub(crate) fn load(source: &SmimeKeySource) -> Result<LoadedCertificate, SmimeFa
     );
     let mut chain = match source.format {
         SmimeCredentialFormat::Pfx => {
-            let archive =
-                Pkcs12::from_der(&encoded).map_err(|_| SmimeFailure::CertificateInvalid)?;
-            let parsed = archive
-                .parse2(&password)
-                .map_err(|_| SmimeFailure::WrongPassword)?;
-            let leaf = parsed.cert.ok_or(SmimeFailure::CertificateMissing)?;
-            let mut chain = vec![leaf];
-            if let Some(ca) = parsed.ca {
-                chain.extend(ca);
-            }
+            let archive = super::pfx::parse(&encoded, password.as_bytes())?;
+            let mut chain = vec![archive.leaf];
+            chain.extend(archive.chain);
             chain
         }
         SmimeCredentialFormat::Pem => {
-            let certificates =
-                X509::stack_from_pem(&encoded).map_err(|_| SmimeFailure::CertificateInvalid)?;
-            if certificates.is_empty() || certificates.len() > MAX_SMIME_CERT_CHAIN {
+            let certificates = parse_pem_chain(&encoded)?;
+            if certificates.len() > MAX_SMIME_CERT_CHAIN {
                 return Err(SmimeFailure::CertificateInvalid);
             }
             certificates
         }
-        SmimeCredentialFormat::Der => {
-            vec![X509::from_der(&encoded).map_err(|_| SmimeFailure::CertificateInvalid)?]
-        }
+        SmimeCredentialFormat::Der => vec![parse_certificate(&encoded)?],
     };
     let leaf = chain.remove(0);
     let private_key = match source.format {
         SmimeCredentialFormat::Pfx => {
-            let archive =
-                Pkcs12::from_der(&encoded).map_err(|_| SmimeFailure::CertificateInvalid)?;
-            archive
-                .parse2(&password)
-                .map_err(|_| SmimeFailure::WrongPassword)?
-                .pkey
+            let archive = super::pfx::parse(&encoded, password.as_bytes())?;
+            archive.private_key
         }
         SmimeCredentialFormat::Pem => match key_bytes {
-            Some(bytes) => Some(
-                PKey::private_key_from_pem(&bytes)
-                    .or_else(|_| {
-                        PKey::private_key_from_pkcs8_passphrase(&bytes, password.as_bytes())
-                    })
-                    .or_else(|_| PKey::private_key_from_der(&bytes))
-                    .map_err(|_| {
-                        if password.is_empty() {
-                            SmimeFailure::CertificateInvalid
-                        } else {
-                            SmimeFailure::WrongPassword
-                        }
-                    })?,
-            ),
-            None => match PKey::private_key_from_pem(&encoded)
-                .or_else(|_| PKey::private_key_from_pkcs8_passphrase(&encoded, password.as_bytes()))
-            {
+            Some(bytes) => Some(parse_private_key(&bytes, password.as_bytes())?),
+            None => match parse_private_key(&encoded, password.as_bytes()) {
                 Ok(key) => Some(key),
-                Err(_)
-                    if !password.is_empty()
-                        && encoded
-                            .windows(22)
-                            .any(|window| window == b"ENCRYPTED PRIVATE KEY") =>
-                {
-                    return Err(SmimeFailure::WrongPassword);
-                }
+                Err(SmimeFailure::WrongPassword) => return Err(SmimeFailure::WrongPassword),
                 Err(_) => None,
             },
         },
         SmimeCredentialFormat::Der => key_bytes
-            .map(|bytes| {
-                PKey::private_key_from_der(&bytes).map_err(|_| SmimeFailure::CertificateInvalid)
-            })
+            .map(|bytes| parse_private_key(&bytes, password.as_bytes()))
             .transpose()?,
     };
     let loaded = LoadedCertificate {
@@ -297,31 +343,32 @@ pub(crate) fn seal_private_key(
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>(),
     );
-    let encrypted = key
-        .private_key_to_pkcs8_passphrase(Cipher::aes_256_cbc(), password.as_bytes())
+    let document = key.to_pkcs8().map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let info = pkcs8::PrivateKeyInfo::from_der(&document)
         .map_err(|_| SmimeFailure::CertificateInvalid)?;
-    Ok((encrypted, password))
+    let encrypted = info
+        .encrypt(rand::thread_rng(), password.as_bytes())
+        .map_err(|_| SmimeFailure::CertificateInvalid)?;
+    Ok((encrypted.as_bytes().to_vec(), password))
 }
 
 pub(crate) fn unseal_private_key(
     encrypted: &[u8],
     password: &str,
-) -> Result<PKey<Private>, SmimeFailure> {
-    PKey::private_key_from_pkcs8_passphrase(encrypted, password.as_bytes())
-        .map_err(|_| SmimeFailure::WrongPassword)
+) -> Result<SmimePrivateKey, SmimeFailure> {
+    parse_private_key(encrypted, password)
 }
 
 pub(crate) fn parse_der_chain(
     certificate: &[u8],
     chain: &[Vec<u8>],
 ) -> Result<LoadedCertificate, SmimeFailure> {
-    let leaf = X509::from_der(certificate).map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let leaf = parse_certificate(certificate)?;
     let chain = chain
         .iter()
         .take(MAX_SMIME_CERT_CHAIN)
-        .map(|bytes| X509::from_der(bytes))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| SmimeFailure::CertificateInvalid)?;
+        .map(|bytes| parse_certificate(bytes))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(LoadedCertificate {
         leaf,
         chain,
@@ -329,16 +376,7 @@ pub(crate) fn parse_der_chain(
     })
 }
 
-pub(crate) fn parse_cms(der: &[u8]) -> Result<CmsContentInfo, SmimeFailure> {
-    CmsContentInfo::from_der(der).map_err(|_| SmimeFailure::InvalidMime)
-}
-
 /// A self-signed certificate with an email SAN is also a useful trust anchor.
-pub(crate) fn is_ca(certificate: &X509) -> bool {
-    matches!(
-        certificate
-            .issuer_name()
-            .try_cmp(certificate.subject_name()),
-        Ok(Ordering::Equal)
-    )
+pub(crate) fn is_ca(certificate: &Certificate) -> bool {
+    certificate.tbs_certificate.issuer == certificate.tbs_certificate.subject
 }

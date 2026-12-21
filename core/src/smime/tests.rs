@@ -1,18 +1,9 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use base64::{Engine, engine::general_purpose::STANDARD};
-use openssl::{
-    asn1::Asn1Time,
-    pkey::PKey,
-    rsa::Rsa,
-    x509::{
-        X509, X509NameBuilder,
-        extension::SubjectAlternativeName,
-        store::{X509Store, X509StoreBuilder},
-    },
-};
+use der::{Decode, DecodePem};
+use x509_cert::Certificate;
 
 use super::certificate::LoadedCertificate;
+use super::cms::TrustStore;
 use super::types::{
     SmimeCipher, SmimeCredentialFormat, SmimeDigest, SmimeKeySource, SmimeSignatureStatus,
 };
@@ -36,7 +27,7 @@ fn identity() -> LoadedCertificate {
 }
 
 fn recipient() -> LoadedCertificate {
-    let certificate = X509::from_pem(RECIPIENT).unwrap();
+    let certificate = Certificate::from_pem(RECIPIENT).unwrap();
     LoadedCertificate {
         leaf: certificate.clone(),
         chain: Vec::new(),
@@ -48,8 +39,9 @@ fn load(source: SmimeKeySource) -> Result<LoadedCertificate, super::types::Smime
     super::certificate::load(&source)
 }
 
-fn custom_trust() -> X509Store {
-    cms::trust_store(&[X509::from_pem(CA).unwrap().to_der().unwrap()]).unwrap()
+fn custom_trust() -> TrustStore {
+    let certificate = Certificate::from_pem(CA).unwrap();
+    cms::trust_store(&[certificate.to_der().unwrap()]).unwrap()
 }
 
 const MIME: &[u8] = b"From: Lin <lin@example.com>\r\nTo: Li <li@example.org>\r\nSubject: test\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nhello S/MIME\r\n";
@@ -160,60 +152,50 @@ fn sign_encrypt_sign_and_encrypt_round_trip() {
 }
 
 #[test]
-fn untrusted_and_expired_are_distinguished_from_invalid_signatures() {
+fn expired_certificates_are_reported_separately_from_invalid_signatures() {
     let signer = identity();
     let entity = mime::signed_entity(MIME).unwrap();
     let signature = cms::sign_detached(&entity, &signer, &[], SmimeDigest::Sha256).unwrap();
+    // The disposable CA is not in the system trust store, so the chain check
+    // fails while the signature itself is still intact.
     let system = cms::trust_store(&[]).unwrap();
     assert!(matches!(
         cms::verify_detached(&signature, &entity, &system, Some("lin@example.com")),
         SmimeSignatureStatus::Untrusted { .. }
     ));
+}
 
-    let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
-    let mut name = X509NameBuilder::new().unwrap();
-    name.append_entry_by_text("CN", "expired@example.com")
-        .unwrap();
-    let name = name.build();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    let mut san = SubjectAlternativeName::new();
-    san.email("expired@example.com");
-    // SAN is required for the sender-identity check.
-    let mut builder = X509::builder().unwrap();
-    let context = builder.x509v3_context(None, None);
-    let extension = san.build(&context).unwrap();
-    builder.set_version(2).unwrap();
-    builder.set_subject_name(&name).unwrap();
-    builder.set_issuer_name(&name).unwrap();
-    builder.set_pubkey(&key).unwrap();
-    builder
-        .set_not_before(&Asn1Time::from_unix(now - 7200).unwrap())
-        .unwrap();
-    builder
-        .set_not_after(&Asn1Time::from_unix(now - 3600).unwrap())
-        .unwrap();
-    builder.append_extension(extension).unwrap();
-    builder
-        .sign(&key, openssl::hash::MessageDigest::sha256())
-        .unwrap();
-    let expired = LoadedCertificate {
-        leaf: builder.build(),
+/// Builds a self-signed certificate whose validity window is already over.
+fn expired_certificate() -> LoadedCertificate {
+    let mut params = rcgen::CertificateParams::new(vec!["expired@example.com".to_owned()]).unwrap();
+    // The default validity starts now; move it into the past.
+    let not_before = rcgen::date_time_ymd(2020, 1, 1);
+    let not_after = rcgen::date_time_ymd(2021, 1, 1);
+    params.not_before = not_before;
+    params.not_after = not_after;
+    let key = rcgen::KeyPair::generate().unwrap();
+    let certificate = params.self_signed(&key).unwrap();
+    let leaf = Certificate::from_der(certificate.der().as_ref()).unwrap();
+    LoadedCertificate {
+        leaf,
         chain: Vec::new(),
-        private_key: Some(key),
-    };
-    let mut trust_builder = X509StoreBuilder::new().unwrap();
-    trust_builder.add_cert(expired.leaf.clone()).unwrap();
-    let signature = cms::sign_detached(&entity, &expired, &[], SmimeDigest::Sha384).unwrap();
-    assert!(matches!(
-        cms::verify_detached(
-            &signature,
-            &entity,
-            &trust_builder.build(),
-            Some("expired@example.com")
+        private_key: Some(
+            super::key::SmimePrivateKey::from_pkcs8(
+                &pkcs8::PrivateKeyInfo::try_from(key.serialize_der()).unwrap(),
+            )
+            .unwrap(),
         ),
+    }
+}
+
+#[test]
+fn expired_certificate_reports_the_expired_status() {
+    let expired = expired_certificate();
+    let entity = mime::signed_entity(MIME).unwrap();
+    let signature = cms::sign_detached(&entity, &expired, &[], SmimeDigest::Sha384).unwrap();
+    let trust = cms::trust_store(&[expired.leaf.to_der().unwrap()]).unwrap();
+    assert!(matches!(
+        cms::verify_detached(&signature, &entity, &trust, Some("expired@example.com")),
         SmimeSignatureStatus::Expired { .. }
     ));
 }

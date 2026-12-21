@@ -4,10 +4,12 @@
 
 ## 边界与模块
 
-S/MIME 保护邮件内容，与 SMTP / IMAP 的传输层 TLS 相互独立。`core/src/smime/` 包含共享 DTO、X.509 / PKCS#12 加载、CMS、MIME 构造、发送保护和读取验证；`accounts/smime.rs` 负责按发件人与接收者选择本地证书；`app/smime.rs` 提供导入、删除、公开证书导出和内存解密服务。rust-openssl 未暴露的少量 CMS C API 放在独立的 `crates/smime-ffi`：只有该 crate 放行 `unsafe`，每个调用点都有 SAFETY 说明；`mailx-core` 继续遵守工作区的 `unsafe_code = "forbid"`。
+S/MIME 保护邮件内容，与 SMTP / IMAP 的传输层 TLS 相互独立。`core/src/smime/` 包含共享 DTO、X.509 / PKCS#12 加载、CMS、MIME 构造、发送保护和读取验证；`accounts/smime.rs` 负责按发件人与接收者选择本地证书；`app/smime.rs` 提供导入、删除、公开证书导出和内存解密服务。整套实现为纯安全 Rust，不引入 OpenSSL 或任何原生 C 编译链；`mailx-core` 继续遵守工作区的 `unsafe_code = "forbid"`。选型理由与迁移路径见 `docs/architecture/smime-pure-rust.md`。
 
-- `certificate.rs`：PEM、DER、PFX/P12，证书链、SAN / CN 邮箱、用途、有效期和公私钥匹配。
-- `cms.rs`：CMS SignedData / EnvelopedData；签名摘要通过 OpenSSL `CMS_add1_signer` 配置。
+- `certificate.rs`：PEM、DER、PFX/P12 的纯 Rust 解析（`x509-cert` / `pkcs8` / `pkcs5`），证书链、SAN / CN 邮箱、用途、有效期和公私钥匹配。
+- `key.rs`：`RsaPrivateKey` 与 P-256 / P-384 ECDSA 私钥的统一枚举；通过 `signature` trait 为 CMS builder 提供单一签名器。
+- `pfx.rs`：PKCS#12 的 PBES2 / PBKDF2 解密、MAC 校验与 SafeBag 遍历；RC2 / RC4 等旧算法明确拒绝。
+- `cms.rs`：基于 `cms` crate 的 CMS SignedData / EnvelopedData 构建，签名与验签、加密与解密均使用 RustCrypto。
 - `mime.rs`：保留被签名实体的原始字节，生成 `multipart/signed` 与 `application/pkcs7-mime`。
 - `compose.rs`：先签名、再整体加密；所有 To / Cc / Bcc 与发送者都作为加密接收者。
 - `message.rs`：验签、解密、解密后验签；返回净化 HTML、纯文本和传输解码后的附件。
@@ -20,13 +22,13 @@ S/MIME 保护邮件内容，与 SMTP / IMAP 的传输层 TLS 相互独立。`cor
 
 ## 证书与秘密
 
-迁移 74 创建 `smime_certificates`。SQLite 保存公开证书链、邮箱、用途标记、AES-256-CBC 加密的 PKCS#8 私钥 BLOB 与 `private_key_ref`；随机私钥保护密码只存入既有 SecretStore。导入密码仅用于当次解析，不保存。删除证书时先删数据库行，再删除对应 SecretStore 项；插入失败时回滚刚写入的秘密。
+迁移 76 创建 `smime_certificates`（上游占用 74 / 75 后顺延）。SQLite 保存公开证书链、邮箱、用途标记、PKCS#5 v2 加密的 PKCS#8 私钥 BLOB 与 `private_key_ref`；随机私钥保护密码只存入既有 SecretStore。导入密码仅用于当次解析，不保存。删除证书时先删数据库行，再删除对应 SecretStore 项；插入失败时回滚刚写入的秘密。
 
 公开个人证书允许无私钥导入，用于接收者加密；CA 必须开启“受信任 CA”且不能携带私钥。私钥和密码没有读取 RPC，公开导出只返回 PEM 证书链。导入文件内容以 base64 传输，后端不打开页面指定的任意路径，单文件上限 8 MiB，证书链上限 16。
 
 ## 验证与信任
 
-验签先以 `NO_SIGNER_CERT_VERIFY` 证明 CMS 签名数学有效，再将内嵌证书链交给 `X509StoreContext`。信任库合并系统路径、操作系统原生证书和用户导入的 CA。结果区分有效、过期 / 尚未生效、不受信任、用途或邮箱不匹配、无效、不支持；不把“跳过链验证”报告为成功。
+验签先用 `rsa` / `p256` / `p384` 的验签器证明 CMS 签名数学有效（RFC 5652 § 5.4 的 signed-attributes SET OF 编码），再沿内嵌证书链逐级验证签名，直到命中信任锚。信任库合并 `rustls-native-certs` 读取的操作系统原生证书和用户导入的 CA。结果区分有效、过期 / 尚未生效、不受信任、用途或邮箱不匹配、无效、不支持；不把“跳过链验证”报告为成功。
 
 当前版本不进行在线 OCSP / CRL 吊销检查。用户需确认 CA 配置和证书有效期；这不等于证明证书未被签发者撤销。
 
@@ -36,10 +38,16 @@ S/MIME 保护邮件内容，与 SMTP / IMAP 的传输层 TLS 相互独立。`cor
 
 ## 依赖
 
-- `openssl` + `openssl-sys`（`vendored`）：CMS、X.509、PKCS#12 与加密私钥；静态链接避免发布产物依赖用户安装 OpenSSL。
-- 内部新增 `mailx-smime-ffi`：隔离 `CMS_add1_signer`、`CMS_final` 和 CMS 证书栈访问的 C 调用，不引入新的第三方运行时依赖。
-- `rustls-native-certs`：读取各操作系统原生信任库，与 OpenSSL 默认路径及自定义 CA 合并。
+全部为纯 Rust，桌面 / 移动端 / 服务端共享同一套密码学栈，不引入 vendored OpenSSL 或 C 编译链：
+
+- `cms`（`builder`）：CMS SignedData / EnvelopedData 的 ASN.1 结构与构建器；验签与解密由 `core/src/smime/cms.rs` 实现。
+- `x509-cert` / `const-oid` / `spki`：X.509 证书与扩展解析；`der` 0.7 一代与 CMS / PKCS#8 类型互通。
+- `pkcs8` / `pkcs5` / `pkcs12`：私钥（含加密）与 PKCS#12 结构；PBES2 / PBKDF2 由 `pkcs5` 处理。
+- `rsa` / `ecdsa` / `p256` / `p384` / `signature` / `sha1` / `sha2` / `hmac`：签名、验签、密钥传输与 MAC。
+- `rustls-native-certs`：读取各操作系统原生信任库，与用户导入的 CA 合并。
 - 既有 `base64`、`zeroize`、`getrandom`、`uuid`、`mail-parser` 继续复用。
+
+CI 不再需要预构建 OpenSSL 缓存；`prebuilt-openssl.yml`、对应 composite action 与相关环境变量已移除。
 
 ## 测试与互操作
 

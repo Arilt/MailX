@@ -1,0 +1,261 @@
+//! PKCS#12 (PFX) archive parsing.
+//!
+//! The `pkcs12` crate supplies the ASN.1 structures and the RFC 7292 KDF,
+//! while password-based encryption is delegated to `pkcs5` (PBES2) and
+//! `pkcs8` (shrouded key bags), both pure Rust. Legacy RC2/RC4 archives are
+//! rejected rather than silently mis-parsed.
+use cms::enveloped_data::EncryptedContentInfo;
+use const_oid::ObjectIdentifier;
+use der::{
+    asn1::{AnyRef, OctetString},
+    Decode, DecodeValue, Encode, Header, Reader, Sequence, Tag, TagNumber,
+};
+use hmac::{Hmac, Mac};
+use pkcs12::cert_type::CertBag;
+use pkcs12::digest_info::DigestInfo;
+use pkcs12::kdf::{derive_key, Pkcs12KeyType};
+use pkcs12::pfx::Pfx;
+use pkcs12::safe_bag::SafeContents;
+use pkcs8::EncryptedPrivateKeyInfo;
+use sha1::Sha1;
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
+use x509_cert::Certificate;
+
+use super::key::{KeyError, SmimePrivateKey};
+use super::types::SmimeFailure;
+
+/// `id-data` from RFC 5911 — a plaintext SafeContents payload.
+const ID_DATA: ObjectIdentifier = const_oid::db::rfc5911::ID_DATA;
+/// `id-encryptedData` from RFC 5911 — a PBES2-protected SafeContents payload.
+const ID_ENCRYPTED_DATA: ObjectIdentifier = const_oid::db::rfc5911::ID_ENCRYPTED_DATA;
+const KEY_BAG: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.12.10.1.1");
+const SHROUDED_KEY_BAG: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.12.10.1.2");
+const CERT_BAG: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.12.10.1.3");
+/// `pkcs-9 x509Certificate` certificate type.
+const X509_CERTIFICATE: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.22.1");
+/// `hmacWithSHA1` / `hmacWithSHA256`, used by PKCS#12 MACs.
+const HMAC_SHA1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.2.7");
+const HMAC_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.2.9");
+
+/// The contents of a parsed PFX archive.
+pub(crate) struct PfxArchive {
+    pub leaf: Certificate,
+    pub chain: Vec<Certificate>,
+    pub private_key: Option<SmimePrivateKey>,
+}
+
+/// Parses a PKCS#12 archive protected with `password`.
+pub(crate) fn parse(der: &[u8], password: &[u8]) -> Result<PfxArchive, SmimeFailure> {
+    let pfx = Pfx::from_der(der).map_err(|_| SmimeFailure::CertificateInvalid)?;
+
+    // `ContentInfo.content` is already unwrapped from the `[0] EXPLICIT`
+    // field. For `id-data` it is an OCTET STRING whose payload is the DER
+    // encoded `AuthenticatedSafe`; for `id-encryptedData` it is the
+    // `EncryptedData` SEQUENCE itself.
+    let auth_safe_content = pfx.auth_safe.content.value();
+    let (safe_der, mac_message) = if pfx.auth_safe.content_type == ID_DATA {
+        let octets =
+            OctetString::from_der(auth_safe_content).map_err(|_| SmimeFailure::CertificateInvalid)?;
+        let payload = octets.as_bytes().to_vec();
+        (payload.clone(), payload)
+    } else if pfx.auth_safe.content_type == ID_ENCRYPTED_DATA {
+        let encrypted = EncryptedDataContent::from_der(auth_safe_content)
+            .map_err(|_| SmimeFailure::CertificateInvalid)?;
+        let plaintext = decrypt_pbes2(&encrypted.info, password)?;
+        (plaintext.clone(), plaintext)
+    } else {
+        return Err(SmimeFailure::UnsupportedAlgorithm);
+    };
+
+    // RFC 7292 §5.1: the MAC covers the AuthenticatedSafe payload, excluding
+    // the outer OCTET STRING tag and length bytes. Verify it before trusting
+    // anything extracted from the archive.
+    if let Some(mac_data) = pfx.mac_data.as_ref() {
+        verify_mac(
+            &mac_data.mac,
+            mac_data.mac_salt.as_bytes(),
+            mac_data.iterations,
+            password,
+            &mac_message,
+        )?;
+    }
+
+    let bags = SafeContents::from_der(&safe_der).map_err(|_| SmimeFailure::CertificateInvalid)?;
+    collect_bags(bags, password)
+}
+
+/// Walks safe bags into a leaf certificate, its chain, and one private key.
+fn collect_bags(bags: SafeContents, password: &[u8]) -> Result<PfxArchive, SmimeFailure> {
+    let mut leaf: Option<Certificate> = None;
+    let mut chain: Vec<Certificate> = Vec::new();
+    let mut private_key: Option<SmimePrivateKey> = None;
+    for bag in bags {
+        // `SafeBag.bag_value` stores the complete `[0] EXPLICIT` TLV produced
+        // by the `pkcs12` decoder; unwrap it to the inner bag TLV.
+        let value = bag_value_tlv(&bag.bag_value)?;
+        match bag.bag_id {
+            CERT_BAG => {
+                if let Some(certificate) = parse_certificate_bag(value)? {
+                    if leaf.is_none() {
+                        leaf = Some(certificate);
+                    } else {
+                        chain.push(certificate);
+                    }
+                }
+            }
+            KEY_BAG => {
+                if let Ok(info) = pkcs8::PrivateKeyInfo::from_der(value) {
+                    private_key = Some(SmimePrivateKey::from_pkcs8(&info).map_err(map_key_error)?);
+                }
+            }
+            SHROUDED_KEY_BAG => {
+                private_key = Some(decrypt_shrouded_key(value, password)?);
+            }
+            // Nested safe contents are rare; ignore them rather than risk
+            // attributing a key to the wrong certificate.
+            _ => {}
+        }
+    }
+    let leaf = leaf.ok_or(SmimeFailure::CertificateMissing)?;
+    Ok(PfxArchive {
+        leaf,
+        chain,
+        private_key,
+    })
+}
+
+/// Strips the `[0] EXPLICIT` wrapper stored in a decoded `SafeBag`.
+fn bag_value_tlv(value: &[u8]) -> Result<&[u8], SmimeFailure> {
+    if value.first() != Some(&0xA0) {
+        return Ok(value);
+    }
+    let any = AnyRef::from_der(value).map_err(|_| SmimeFailure::CertificateInvalid)?;
+    if any.tag() != Tag::ContextSpecific(TagNumber::N0) {
+        return Err(SmimeFailure::CertificateInvalid);
+    }
+    Ok(any.value())
+}
+
+/// Minimal decoder for the CMS `EncryptedData` wrapper PKCS#12 uses for the
+/// authenticated safe. Only its `encryptedContentInfo` is relevant.
+struct EncryptedDataContent {
+    info: EncryptedContentInfo,
+}
+
+impl<'a> DecodeValue<'a> for EncryptedDataContent {
+    fn decode_value<R: Reader<'a>>(reader: &mut R, header: Header) -> der::Result<Self> {
+        reader.read_nested(header.length, |reader| {
+            let _version: der::asn1::UintRef = reader.decode()?;
+            let info = EncryptedContentInfo::decode(reader)?;
+            Ok(Self { info })
+        })
+    }
+}
+
+impl Sequence<'_> for EncryptedDataContent {}
+
+/// Decrypts a PBES2-protected blob using `pkcs5`, avoiding hand-rolled KDF/CBC.
+fn decrypt_pbes2(info: &EncryptedContentInfo, password: &[u8]) -> Result<Vec<u8>, SmimeFailure> {
+    let algorithm_der = info
+        .content_enc_alg
+        .to_der()
+        .map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let scheme = pkcs5::EncryptionScheme::try_from(algorithm_der.as_slice())
+        .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?;
+    let ciphertext = info
+        .encrypted_content
+        .as_ref()
+        .ok_or(SmimeFailure::CertificateInvalid)?
+        .as_bytes();
+    scheme
+        .decrypt(password, ciphertext)
+        .map_err(|_| SmimeFailure::WrongPassword)
+}
+
+/// Decrypts a `pkcs8ShroudedKeyBag` – an encrypted PKCS#8 PrivateKeyInfo.
+fn decrypt_shrouded_key(value: &[u8], password: &[u8]) -> Result<SmimePrivateKey, SmimeFailure> {
+    let encrypted =
+        EncryptedPrivateKeyInfo::from_der(value).map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let document = encrypted
+        .decrypt(password)
+        .map_err(|_| SmimeFailure::WrongPassword)?;
+    let info = pkcs8::PrivateKeyInfo::from_der(document.as_bytes())
+        .map_err(|_| SmimeFailure::CertificateInvalid)?;
+    SmimePrivateKey::from_pkcs8(&info).map_err(map_key_error)
+}
+
+/// Parses a `certBag` (RFC 7292 § 4.2.3) and returns its X.509 certificate.
+fn parse_certificate_bag(value: &[u8]) -> Result<Option<Certificate>, SmimeFailure> {
+    let bag = CertBag::from_der(value).map_err(|_| SmimeFailure::CertificateInvalid)?;
+    if bag.cert_id != X509_CERTIFICATE {
+        return Ok(None);
+    }
+    Certificate::from_der(bag.cert_value.as_bytes())
+        .map(Some)
+        .map_err(|_| SmimeFailure::CertificateInvalid)
+}
+
+fn map_key_error(error: KeyError) -> SmimeFailure {
+    match error {
+        KeyError::Unsupported => SmimeFailure::UnsupportedAlgorithm,
+        KeyError::Malformed => SmimeFailure::CertificateInvalid,
+    }
+}
+
+/// Verifies the archive MAC (RFC 7292 § 4) with the crate's RFC 7292 KDF and a
+/// constant-time comparison.
+fn verify_mac(
+    digest_info: &DigestInfo,
+    salt: &[u8],
+    iterations: i32,
+    password: &[u8],
+    authenticated_safe: &[u8],
+) -> Result<(), SmimeFailure> {
+    // `derive_key` wants a BMPString (UTF-16BE, no BOM, two terminating zero
+    // bytes) rather than the raw UTF-8 password.
+    let mut bmp_password = Vec::with_capacity((password.len() + 1) * 2);
+    for byte in password {
+        bmp_password.push(0);
+        bmp_password.push(*byte);
+    }
+    bmp_password.extend_from_slice(&[0, 0]);
+
+    let computed = match digest_info.algorithm.oid {
+        HMAC_SHA1 => {
+            let key = derive_key::<Sha1>(
+                &bmp_password,
+                salt,
+                Pkcs12KeyType::Mac,
+                iterations,
+                20,
+            );
+            let mut mac =
+                Hmac::<Sha1>::new_from_slice(&key).map_err(|_| SmimeFailure::CertificateInvalid)?;
+            mac.update(authenticated_safe);
+            mac.finalize().into_bytes().to_vec()
+        }
+        HMAC_SHA256 => {
+            let key = derive_key::<Sha256>(
+                &bmp_password,
+                salt,
+                Pkcs12KeyType::Mac,
+                iterations,
+                32,
+            );
+            let mut mac =
+                Hmac::<Sha256>::new_from_slice(&key).map_err(|_| SmimeFailure::CertificateInvalid)?;
+            mac.update(authenticated_safe);
+            mac.finalize().into_bytes().to_vec()
+        }
+        _ => return Err(SmimeFailure::UnsupportedAlgorithm),
+    };
+
+    if bool::from(computed.ct_eq(digest_info.digest.as_bytes())) {
+        Ok(())
+    } else {
+        Err(SmimeFailure::WrongPassword)
+    }
+}
