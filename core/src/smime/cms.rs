@@ -478,7 +478,11 @@ pub(crate) fn encrypt(
             address: String::new(),
         });
     }
-    let mut rng = rand::thread_rng();
+    // Each recipient builder holds a mutable borrow of its RNG for the whole
+    // lifetime of `builder`, so give every recipient its own RNG.
+    let mut rngs: Vec<rand::rngs::ThreadRng> = (0..recipients.len())
+        .map(|_| rand::thread_rng())
+        .collect();
     let mut builder = EnvelopedDataBuilder::new(
         None,
         content,
@@ -486,7 +490,7 @@ pub(crate) fn encrypt(
         None,
     )
     .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?;
-    for recipient in recipients {
+    for (recipient, rng) in recipients.iter().zip(rngs.iter_mut()) {
         let Some(public_key) = rsa_public_key(&recipient.leaf) else {
             return Err(SmimeFailure::UnsupportedAlgorithm);
         };
@@ -501,7 +505,7 @@ pub(crate) fn encrypt(
                 KeyTransRecipientInfoBuilder::new(
                     identifier,
                     KeyEncryptionInfo::Rsa(public_key),
-                    &mut rng,
+                    rng,
                 )
                 .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?,
             )
