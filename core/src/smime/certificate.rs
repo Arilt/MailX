@@ -89,11 +89,6 @@ impl LoadedCertificate {
         not_before(&self.leaf) <= *moment && *moment <= not_after(&self.leaf)
     }
 
-    /// True when the certificate is expired or not yet valid at `moment`.
-    pub fn is_expired_at(&self, moment: &chrono::DateTime<chrono::Utc>) -> bool {
-        not_before(&self.leaf) > *moment || *moment > not_after(&self.leaf)
-    }
-
     fn key_usage_allows(&self, encryption: bool) -> bool {
         let Ok(Some((_, usage))) = self.leaf.tbs_certificate.get::<KeyUsage>() else {
             return true;
@@ -111,8 +106,7 @@ impl LoadedCertificate {
         };
         usage
             .0
-            .iter()
-            .any(|oid| *oid == const_oid::db::rfc5912::ID_KP_EMAIL_PROTECTION)
+            .contains(&const_oid::db::rfc5912::ID_KP_EMAIL_PROTECTION)
             || usage.0.is_empty()
     }
 
@@ -174,12 +168,11 @@ fn common_names(name: &x509_cert::name::Name) -> Vec<String> {
     let mut values = Vec::new();
     for rdn in name.0.iter() {
         for attribute in rdn.0.iter() {
-            if attribute.oid == const_oid::db::rfc4519::COMMON_NAME {
-                if let Ok(value) = der::AnyRef::from(&attribute.value)
-                    .decode_as::<Utf8StringRef<'_>>()
-                {
-                    values.push(value.as_str().to_owned());
-                }
+            if attribute.oid == const_oid::db::rfc4519::COMMON_NAME
+                && let Ok(value) =
+                    der::AnyRef::from(&attribute.value).decode_as::<Utf8StringRef<'_>>()
+            {
+                values.push(value.as_str().to_owned());
             }
         }
     }
@@ -252,8 +245,8 @@ fn parse_private_key(bytes: &[u8], password: &[u8]) -> Result<SmimePrivateKey, S
             .map_err(|_| SmimeFailure::CertificateInvalid)?;
         return SmimePrivateKey::from_pkcs8(&info).map_err(map_key_error);
     }
-    let info = pkcs8::PrivateKeyInfo::try_from(bytes)
-        .map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let info =
+        pkcs8::PrivateKeyInfo::try_from(bytes).map_err(|_| SmimeFailure::CertificateInvalid)?;
     SmimePrivateKey::from_pkcs8(&info).map_err(map_key_error)
 }
 
@@ -349,9 +342,11 @@ pub(crate) fn seal_private_key(
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>(),
     );
-    let document = key.to_pkcs8().map_err(|_| SmimeFailure::CertificateInvalid)?;
-    let info = pkcs8::PrivateKeyInfo::from_der(&document)
+    let document = key
+        .to_pkcs8()
         .map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let info =
+        pkcs8::PrivateKeyInfo::from_der(&document).map_err(|_| SmimeFailure::CertificateInvalid)?;
     let encrypted = info
         .encrypt(rand::thread_rng(), password.as_bytes())
         .map_err(|_| SmimeFailure::CertificateInvalid)?;

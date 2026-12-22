@@ -14,9 +14,7 @@ use pkcs8::EncodePrivateKey;
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use sha2::{Sha256, Sha384, Sha512};
 use signature::{Keypair, SignatureEncoding, Signer};
-use spki::{
-    AlgorithmIdentifierOwned, DynSignatureAlgorithmIdentifier, EncodePublicKey,
-};
+use spki::{AlgorithmIdentifierOwned, DynSignatureAlgorithmIdentifier, EncodePublicKey};
 
 /// Digests usable for CMS message digests and signatures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +158,10 @@ impl SmimeSigner {
 }
 
 /// The verifying key that matches a [`SmimeSigner`].
+///
+/// Required by the `signature::Keypair` bound on the CMS signer; the CMS
+/// builder only uses the signing side, so these key payloads are never read.
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) enum SmimeVerifyingKey {
     RsaSha256(rsa::pkcs1v15::VerifyingKey<Sha256>),
@@ -183,8 +185,8 @@ impl Keypair for SmimeSigner {
             Self::RsaSha512(key) => SmimeVerifyingKey::RsaSha512(
                 <rsa::pkcs1v15::SigningKey<Sha512> as Keypair>::verifying_key(key),
             ),
-            Self::EcdsaP256(key) => SmimeVerifyingKey::EcdsaP256(key.verifying_key().clone()),
-            Self::EcdsaP384(key) => SmimeVerifyingKey::EcdsaP384(key.verifying_key().clone()),
+            Self::EcdsaP256(key) => SmimeVerifyingKey::EcdsaP256(*key.verifying_key()),
+            Self::EcdsaP384(key) => SmimeVerifyingKey::EcdsaP384(*key.verifying_key()),
         }
     }
 }
@@ -247,21 +249,5 @@ pub(crate) fn digest_for(key: &SmimePrivateKey, requested: DigestAlgorithm) -> D
         SmimePrivateKey::EcdsaP256(_) => DigestAlgorithm::Sha256,
         SmimePrivateKey::EcdsaP384(_) => DigestAlgorithm::Sha384,
         SmimePrivateKey::Rsa(_) => requested,
-    }
-}
-
-/// The `AlgorithmIdentifier` OID for the signature produced by `key`.
-pub(crate) fn signature_algorithm_oid(
-    key: &SmimePrivateKey,
-    digest: DigestAlgorithm,
-) -> const_oid::ObjectIdentifier {
-    match key {
-        SmimePrivateKey::Rsa(_) => match digest {
-            DigestAlgorithm::Sha256 => const_oid::db::rfc5912::SHA_256_WITH_RSA_ENCRYPTION,
-            DigestAlgorithm::Sha384 => const_oid::db::rfc5912::SHA_384_WITH_RSA_ENCRYPTION,
-            DigestAlgorithm::Sha512 => const_oid::db::rfc5912::SHA_512_WITH_RSA_ENCRYPTION,
-        },
-        SmimePrivateKey::EcdsaP256(_) => const_oid::db::rfc5912::ECDSA_WITH_SHA_256,
-        SmimePrivateKey::EcdsaP384(_) => const_oid::db::rfc5912::ECDSA_WITH_SHA_384,
     }
 }

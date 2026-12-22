@@ -7,16 +7,16 @@
 use cms::enveloped_data::EncryptedContentInfo;
 use const_oid::ObjectIdentifier;
 use der::{
-    asn1::{AnyRef, OctetString},
     Decode, DecodeValue, Encode, FixedTag, Header, Reader, Tag, TagNumber, Tagged,
+    asn1::{AnyRef, OctetString},
 };
 use hmac::{Hmac, Mac};
+use pkcs8::EncryptedPrivateKeyInfo;
 use pkcs12::cert_type::CertBag;
 use pkcs12::digest_info::DigestInfo;
-use pkcs12::kdf::{derive_key, Pkcs12KeyType};
+use pkcs12::kdf::{Pkcs12KeyType, derive_key};
 use pkcs12::pfx::Pfx;
 use pkcs12::safe_bag::SafeContents;
-use pkcs8::EncryptedPrivateKeyInfo;
 use sha1::Sha1;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
@@ -34,8 +34,7 @@ const SHROUDED_KEY_BAG: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113549.1.12.10.1.2");
 const CERT_BAG: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.12.10.1.3");
 /// `pkcs-9 x509Certificate` certificate type.
-const X509_CERTIFICATE: ObjectIdentifier =
-    ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.22.1");
+const X509_CERTIFICATE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.22.1");
 /// `hmacWithSHA1` / `hmacWithSHA256`, used by PKCS#12 MACs.
 const HMAC_SHA1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.2.7");
 const HMAC_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.2.9");
@@ -57,8 +56,8 @@ pub(crate) fn parse(der: &[u8], password: &[u8]) -> Result<PfxArchive, SmimeFail
     // `EncryptedData` SEQUENCE itself.
     let auth_safe_content = pfx.auth_safe.content.value();
     let (safe_der, mac_message) = if pfx.auth_safe.content_type == ID_DATA {
-        let octets =
-            OctetString::from_der(auth_safe_content).map_err(|_| SmimeFailure::CertificateInvalid)?;
+        let octets = OctetString::from_der(auth_safe_content)
+            .map_err(|_| SmimeFailure::CertificateInvalid)?;
         let payload = octets.as_bytes().to_vec();
         (payload.clone(), payload)
     } else if pfx.auth_safe.content_type == ID_ENCRYPTED_DATA {
@@ -230,28 +229,16 @@ fn verify_mac(
 
     let computed = match digest_info.algorithm.oid {
         HMAC_SHA1 => {
-            let key = derive_key::<Sha1>(
-                &bmp_password,
-                salt,
-                Pkcs12KeyType::Mac,
-                iterations,
-                20,
-            );
+            let key = derive_key::<Sha1>(&bmp_password, salt, Pkcs12KeyType::Mac, iterations, 20);
             let mut mac =
                 Hmac::<Sha1>::new_from_slice(&key).map_err(|_| SmimeFailure::CertificateInvalid)?;
             mac.update(authenticated_safe);
             mac.finalize().into_bytes().to_vec()
         }
         HMAC_SHA256 => {
-            let key = derive_key::<Sha256>(
-                &bmp_password,
-                salt,
-                Pkcs12KeyType::Mac,
-                iterations,
-                32,
-            );
-            let mut mac =
-                Hmac::<Sha256>::new_from_slice(&key).map_err(|_| SmimeFailure::CertificateInvalid)?;
+            let key = derive_key::<Sha256>(&bmp_password, salt, Pkcs12KeyType::Mac, iterations, 32);
+            let mut mac = Hmac::<Sha256>::new_from_slice(&key)
+                .map_err(|_| SmimeFailure::CertificateInvalid)?;
             mac.update(authenticated_safe);
             mac.finalize().into_bytes().to_vec()
         }

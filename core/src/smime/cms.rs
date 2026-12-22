@@ -27,12 +27,6 @@ use super::types::{
     SmimeCipher, SmimeDigest, SmimeFailure, SmimeSignatureInfo, SmimeSignatureStatus,
 };
 
-/// A trust anchor: a certificate the chain must reach.
-#[derive(Clone, Debug)]
-pub(crate) struct TrustAnchor {
-    pub certificate: Certificate,
-}
-
 /// The set of certificates a received signature or chain is checked against.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TrustStore {
@@ -50,9 +44,7 @@ impl TrustStore {
             }
         }
         for der in extra_certificates {
-            anchors.push(
-                Certificate::from_der(der).map_err(|_| SmimeFailure::CertificateInvalid)?,
-            );
+            anchors.push(Certificate::from_der(der).map_err(|_| SmimeFailure::CertificateInvalid)?);
         }
         Ok(Self { anchors })
     }
@@ -96,12 +88,7 @@ fn rsa_public_key(certificate: &Certificate) -> Option<rsa::RsaPublicKey> {
     if spki.algorithm.oid != const_oid::db::rfc5912::RSA_ENCRYPTION {
         return None;
     }
-    rsa::RsaPublicKey::from_public_key_der(
-        &spki
-            .to_der()
-            .ok()?,
-    )
-    .ok()
+    rsa::RsaPublicKey::from_public_key_der(&spki.to_der().ok()?).ok()
 }
 
 /// Signs arbitrary bytes as detached CMS. The digest is configurable; the
@@ -269,11 +256,7 @@ fn signer_certificate(signed: &SignedData, embedded: &[Certificate]) -> Option<C
 ///
 /// RFC 5652 § 5.4: when signed attributes are present the signature covers
 /// their DER encoding as a SET OF; otherwise it covers the content itself.
-fn verify_signer(
-    signer_info: &SignerInfo,
-    signer: &Certificate,
-    content: &[u8],
-) -> bool {
+fn verify_signer(signer_info: &SignerInfo, signer: &Certificate, content: &[u8]) -> bool {
     let Some(signed_attributes) = signer_info.signed_attrs.as_ref() else {
         return false;
     };
@@ -406,11 +389,7 @@ fn email_addresses(certificate: &Certificate) -> Vec<String> {
 /// directly or through the embedded intermediates. Each link must be signed by
 /// the next certificate, which keeps the check honest without pulling in a
 /// full path-validation engine.
-fn chain_trusts(
-    leaf: &Certificate,
-    intermediates: &[Certificate],
-    trust: &TrustStore,
-) -> bool {
+fn chain_trusts(leaf: &Certificate, intermediates: &[Certificate], trust: &TrustStore) -> bool {
     if trust.anchors.is_empty() {
         return false;
     }
@@ -418,20 +397,26 @@ fn chain_trusts(
     let mut used: Vec<Vec<u8>> = Vec::new();
     // Walk at most the number of certificates we know about plus one.
     for _ in 0..=(intermediates.len() + 1) {
-        if trust.anchors.iter().any(|anchor| {
-            anchor.tbs_certificate.subject == current.tbs_certificate.issuer
-        }) {
+        if trust
+            .anchors
+            .iter()
+            .any(|anchor| anchor.tbs_certificate.subject == current.tbs_certificate.issuer)
+        {
             // The issuer is a trust anchor: the chain must still be signed by it.
-            if let Some(anchor) = trust.anchors.iter().find(|anchor| {
-                anchor.tbs_certificate.subject == current.tbs_certificate.issuer
-            }) {
+            if let Some(anchor) = trust
+                .anchors
+                .iter()
+                .find(|anchor| anchor.tbs_certificate.subject == current.tbs_certificate.issuer)
+            {
                 return is_signed_by(&current, anchor);
             }
             return false;
         }
         let Some(issuer) = intermediates.iter().find(|candidate| {
             candidate.tbs_certificate.subject == current.tbs_certificate.issuer
-                && !used.iter().any(|seen| seen == &candidate.to_der().unwrap_or_default())
+                && !used
+                    .iter()
+                    .any(|seen| seen == &candidate.to_der().unwrap_or_default())
         }) else {
             return false;
         };
@@ -480,26 +465,19 @@ pub(crate) fn encrypt(
     }
     // Each recipient builder holds a mutable borrow of its RNG for the whole
     // lifetime of `builder`, so give every recipient its own RNG.
-    let mut rngs: Vec<rand::rngs::ThreadRng> = (0..recipients.len())
-        .map(|_| rand::thread_rng())
-        .collect();
-    let mut builder = EnvelopedDataBuilder::new(
-        None,
-        content,
-        content_encryption(algorithm),
-        None,
-    )
-    .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?;
+    let mut rngs: Vec<rand::rngs::ThreadRng> =
+        (0..recipients.len()).map(|_| rand::thread_rng()).collect();
+    let mut builder = EnvelopedDataBuilder::new(None, content, content_encryption(algorithm), None)
+        .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?;
     for (recipient, rng) in recipients.iter().zip(rngs.iter_mut()) {
         let Some(public_key) = rsa_public_key(&recipient.leaf) else {
             return Err(SmimeFailure::UnsupportedAlgorithm);
         };
-        let identifier = RecipientIdentifier::IssuerAndSerialNumber(
-            cms::cert::IssuerAndSerialNumber {
+        let identifier =
+            RecipientIdentifier::IssuerAndSerialNumber(cms::cert::IssuerAndSerialNumber {
                 issuer: recipient.leaf.tbs_certificate.issuer.clone(),
                 serial_number: recipient.leaf.tbs_certificate.serial_number.clone(),
-            },
-        );
+            });
         builder
             .add_recipient_info(
                 KeyTransRecipientInfoBuilder::new(
@@ -525,13 +503,12 @@ pub(crate) fn decrypt(
     encrypted_der: &[u8],
     identities: &[(LoadedCertificate, SmimePrivateKey)],
 ) -> Result<Vec<u8>, SmimeFailure> {
-    let parsed = ContentInfo::from_der(encrypted_der)
-        .map_err(|_| SmimeFailure::InvalidMime)?;
+    let parsed = ContentInfo::from_der(encrypted_der).map_err(|_| SmimeFailure::InvalidMime)?;
     if parsed.content_type != const_oid::db::rfc5911::ID_ENVELOPED_DATA {
         return Err(SmimeFailure::InvalidMime);
     }
-    let enveloped = EnvelopedData::from_der(parsed.content.value())
-        .map_err(|_| SmimeFailure::InvalidMime)?;
+    let enveloped =
+        EnvelopedData::from_der(parsed.content.value()).map_err(|_| SmimeFailure::InvalidMime)?;
     let Some(encrypted_content) = enveloped.encrypted_content.encrypted_content.as_ref() else {
         return Err(SmimeFailure::DecryptFailed);
     };
@@ -571,10 +548,7 @@ fn recover_content_key(
         return None;
     };
     for recipient in enveloped.recip_infos.0.iter() {
-        let RecipientInfo::Ktri(KeyTransRecipientInfo {
-            rid, enc_key, ..
-        }) = recipient
-        else {
+        let RecipientInfo::Ktri(KeyTransRecipientInfo { rid, enc_key, .. }) = recipient else {
             continue;
         };
         let RecipientIdentifier::IssuerAndSerialNumber(identifier) = rid else {
