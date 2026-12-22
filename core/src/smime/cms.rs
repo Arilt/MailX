@@ -509,7 +509,7 @@ pub(crate) fn encrypt(
     }
     let _ = chain;
     let enveloped = builder
-        .build_with_rng(&mut rng)
+        .build_with_rng(&mut rand::thread_rng())
         .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?;
     enveloped
         .to_der()
