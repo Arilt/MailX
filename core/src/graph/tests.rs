@@ -1334,6 +1334,7 @@ async fn queued_mail_on_a_graph_account_is_sent_by_the_worker() {
                 client_mutation_id: uuid::Uuid::new_v4().to_string(),
                 scheduled_at: None,
                 openpgp: None,
+                smime: None,
             },
             0,
         )
