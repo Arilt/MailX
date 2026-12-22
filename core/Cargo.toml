@@ -33,7 +33,7 @@ pkcs8 = { version = "0.10", features = ["alloc", "encryption", "pkcs5", "pem"] }
 pkcs5 = { version = "0.7", features = ["alloc", "pbes2"] }
 pkcs12 = { version = "0.1", features = ["kdf"] }
 rsa = { version = "0.9", features = ["sha2"] }
-ecdsa = { version = "0.16", features = ["digest", "signing", "verifying"] }
+ecdsa = { version = "0.16", features = ["der", "digest", "signing", "verifying"] }
 p256 = { version = "0.13", features = ["ecdsa"] }
 p384 = { version = "0.13", features = ["ecdsa"] }
 aes = "0.8"

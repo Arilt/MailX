@@ -224,9 +224,47 @@ pub(crate) fn parse_certificate(der: &[u8]) -> Result<Certificate, SmimeFailure>
     Certificate::from_der(der).map_err(|_| SmimeFailure::CertificateInvalid)
 }
 
-/// Parses every PEM `CERTIFICATE` block in `bytes`.
+/// Decodes the first PEM block named `label` and returns its DER payload.
+///
+/// PEM bundles may contain several blocks (for example a certificate chain
+/// followed by a private key), so callers locate boundaries explicitly instead
+/// of assuming the document ends at the last `END CERTIFICATE` marker.
+fn pem_block(bytes: &[u8], label: &str) -> Option<Vec<u8>> {
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let start = bytes
+        .windows(begin.len())
+        .position(|window| window == begin.as_bytes())?;
+    let body = &bytes[start + begin.len()..];
+    let stop = body
+        .windows(end.len())
+        .position(|window| window == end.as_bytes())?;
+    let encoded: Vec<u8> = body[..stop]
+        .iter()
+        .copied()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    STANDARD.decode(encoded).ok()
+}
+
+/// Parses every PEM `CERTIFICATE` block in `bytes`, ignoring other blocks.
 pub(crate) fn parse_pem_chain(bytes: &[u8]) -> Result<Vec<Certificate>, SmimeFailure> {
-    let chain = Certificate::load_pem_chain(bytes).map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let begin = b"-----BEGIN CERTIFICATE-----";
+    let end = b"-----END CERTIFICATE-----";
+    let mut chain = Vec::new();
+    let mut rest = bytes;
+    while let Some(start) = rest.windows(begin.len()).position(|window| window == begin) {
+        let block = &rest[start..];
+        let stop = block
+            .windows(end.len())
+            .position(|window| window == end)
+            .ok_or(SmimeFailure::CertificateInvalid)?
+            + end.len();
+        let der =
+            pem_block(&block[..stop], "CERTIFICATE").ok_or(SmimeFailure::CertificateInvalid)?;
+        chain.push(Certificate::from_der(&der).map_err(|_| SmimeFailure::CertificateInvalid)?);
+        rest = &block[stop..];
+    }
     if chain.is_empty() {
         return Err(SmimeFailure::CertificateInvalid);
     }
@@ -235,9 +273,19 @@ pub(crate) fn parse_pem_chain(bytes: &[u8]) -> Result<Vec<Certificate>, SmimeFai
 
 /// Parses a PKCS#8 private key document, optionally decrypting it.
 fn parse_private_key(bytes: &[u8], password: &[u8]) -> Result<SmimePrivateKey, SmimeFailure> {
+    let pem_der = if bytes.windows(5).any(|window| window == b"-----") {
+        Some(
+            pem_block(bytes, "ENCRYPTED PRIVATE KEY")
+                .or_else(|| pem_block(bytes, "PRIVATE KEY"))
+                .ok_or(SmimeFailure::CertificateInvalid)?,
+        )
+    } else {
+        None
+    };
+    let der = pem_der.as_deref().unwrap_or(bytes);
     // An encrypted PKCS#8 document is wrapped in an `EncryptedPrivateKeyInfo`
     // and must be decrypted before the inner `PrivateKeyInfo` can be read.
-    if let Ok(encrypted) = pkcs8::EncryptedPrivateKeyInfo::try_from(bytes) {
+    if let Ok(encrypted) = pkcs8::EncryptedPrivateKeyInfo::try_from(der) {
         let document = encrypted
             .decrypt(password)
             .map_err(|_| SmimeFailure::WrongPassword)?;
@@ -246,7 +294,7 @@ fn parse_private_key(bytes: &[u8], password: &[u8]) -> Result<SmimePrivateKey, S
         return SmimePrivateKey::from_pkcs8(&info).map_err(map_key_error);
     }
     let info =
-        pkcs8::PrivateKeyInfo::try_from(bytes).map_err(|_| SmimeFailure::CertificateInvalid)?;
+        pkcs8::PrivateKeyInfo::try_from(der).map_err(|_| SmimeFailure::CertificateInvalid)?;
     SmimePrivateKey::from_pkcs8(&info).map_err(map_key_error)
 }
 

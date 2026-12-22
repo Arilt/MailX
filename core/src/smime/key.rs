@@ -199,11 +199,12 @@ impl Signer<SmimeSignature> for SmimeSigner {
             Self::RsaSha512(key) => key.try_sign(message)?.to_vec(),
             Self::EcdsaP256(key) => {
                 let sig: p256::ecdsa::Signature = key.try_sign(message)?;
-                sig.to_bytes().to_vec()
+                // RFC 5751 carries ECDSA signatures as DER `ECDSA-Sig-Value`.
+                sig.to_der().to_vec()
             }
             Self::EcdsaP384(key) => {
                 let sig: p384::ecdsa::Signature = key.try_sign(message)?;
-                sig.to_bytes().to_vec()
+                sig.to_der().to_vec()
             }
         };
         Ok(SmimeSignature(bytes))

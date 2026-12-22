@@ -3119,7 +3119,7 @@ mod tests {
         db.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
         apply(&mut db, MIGRATIONS).unwrap();
         db.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
-        assert_eq!(MIGRATIONS.last().unwrap().version, 75);
+        assert_eq!(MIGRATIONS.last().unwrap().version, 76);
 
         // keep_offline defaults to 0, accepts 1, and rejects other values.
         db.execute(
@@ -3307,7 +3307,7 @@ mod tests {
         )
         .unwrap();
         apply(&mut db, MIGRATIONS).unwrap();
-        assert_eq!(MIGRATIONS.last().unwrap().version, 75);
+        assert_eq!(MIGRATIONS.last().unwrap().version, 76);
         let (trash_copy, attempts): (i64, i64) = db
             .query_row(
                 "SELECT trash_copy, attempts FROM message_deletions WHERE message_id = 'm-73'",
