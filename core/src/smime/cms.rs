@@ -216,6 +216,7 @@ pub(crate) fn verify_detached(
     {
         return SmimeSignatureStatus::InvalidPurpose { signer: info };
     }
+    let now = super::certificate::now();
     let not_after = super::certificate::not_after(&signer);
     let not_before = super::certificate::not_before(&signer);
     if now < not_before || now > not_after {
@@ -490,7 +491,7 @@ pub(crate) fn encrypt(
             return Err(SmimeFailure::UnsupportedAlgorithm);
         };
         let identifier = RecipientIdentifier::IssuerAndSerialNumber(
-            x509_cert::name::IssuerAndSerialNumber {
+            cms::cert::IssuerAndSerialNumber {
                 issuer: recipient.leaf.tbs_certificate.issuer.clone(),
                 serial_number: recipient.leaf.tbs_certificate.serial_number.clone(),
             },

@@ -42,11 +42,11 @@ fn certificate_time(certificate: &Certificate, before: bool) -> chrono::DateTime
         .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH)
 }
 
-fn not_before(certificate: &Certificate) -> chrono::DateTime<chrono::Utc> {
+pub(crate) fn not_before(certificate: &Certificate) -> chrono::DateTime<chrono::Utc> {
     certificate_time(certificate, true)
 }
 
-fn not_after(certificate: &Certificate) -> chrono::DateTime<chrono::Utc> {
+pub(crate) fn not_after(certificate: &Certificate) -> chrono::DateTime<chrono::Utc> {
     certificate_time(certificate, false)
 }
 
@@ -129,7 +129,7 @@ impl LoadedCertificate {
         let actual = key
             .public_key_der()
             .map_err(|_| SmimeFailure::CertificateInvalid)?;
-        if expected == actual {
+        if expected == Ok(actual) {
             Ok(())
         } else {
             Err(SmimeFailure::PrivateKeyMismatch)
@@ -362,7 +362,7 @@ pub(crate) fn unseal_private_key(
     encrypted: &[u8],
     password: &str,
 ) -> Result<SmimePrivateKey, SmimeFailure> {
-    parse_private_key(encrypted, password)
+    parse_private_key(encrypted, password.as_bytes())
 }
 
 pub(crate) fn parse_der_chain(

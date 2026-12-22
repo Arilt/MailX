@@ -119,13 +119,12 @@ impl MailxCore {
             .chain(row.chain_der.iter())
             .map(|der| {
                 x509_cert::Certificate::from_der(der)
-                    .and_then(|certificate| certificate.to_pem())
+                    .and_then(|certificate| certificate.to_pem(der::pem::LineEnding::LF))
                     .map_err(|_| error(SmimeFailure::CertificateInvalid))
             })
             .collect::<Result<Vec<_>, _>>()?
             .concat();
-        let pem_chain =
-            String::from_utf8(chain).map_err(|_| error(SmimeFailure::CertificateInvalid))?;
+        let pem_chain = chain;
         let mut info = row
             .public()?
             .info(&row.id, &row.name, row.trust_ca, &row.created_at);

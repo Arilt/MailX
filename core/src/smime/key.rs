@@ -10,7 +10,7 @@
 //! `zeroize::Zeroizing`. They do zeroize their own secret scalar material on
 //! drop (via the underlying bigint/elliptic-curve types), which is why the
 //! wrapper is intentionally omitted here.
-use pkcs8::{DecodePrivateKey, EncodePrivateKey};
+use pkcs8::EncodePrivateKey;
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use sha2::{Sha256, Sha384, Sha512};
 use signature::{Keypair, SignatureEncoding, Signer};
