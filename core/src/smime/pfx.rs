@@ -4,6 +4,7 @@
 //! while password-based encryption is delegated to `pkcs5` (PBES2) and
 //! `pkcs8` (shrouded key bags), both pure Rust. Legacy RC2/RC4 archives are
 //! rejected rather than silently mis-parsed.
+use cms::content_info::ContentInfo;
 use cms::enveloped_data::EncryptedContentInfo;
 use const_oid::ObjectIdentifier;
 use der::{
@@ -38,6 +39,8 @@ const X509_CERTIFICATE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840
 /// `hmacWithSHA1` / `hmacWithSHA256`, used by PKCS#12 MACs.
 const HMAC_SHA1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.2.7");
 const HMAC_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.2.9");
+/// Some PKCS#12 writers (including OpenSSL) name the digest OID directly.
+const SHA1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.14.3.2.26");
 
 /// The contents of a parsed PFX archive.
 pub(crate) struct PfxArchive {
@@ -50,18 +53,22 @@ pub(crate) struct PfxArchive {
 pub(crate) fn parse(der: &[u8], password: &[u8]) -> Result<PfxArchive, SmimeFailure> {
     let pfx = Pfx::from_der(der).map_err(|_| SmimeFailure::CertificateInvalid)?;
 
-    // `ContentInfo.content` is already unwrapped from the `[0] EXPLICIT`
-    // field. For `id-data` it is an OCTET STRING whose payload is the DER
-    // encoded `AuthenticatedSafe`; for `id-encryptedData` it is the
-    // `EncryptedData` SEQUENCE itself.
-    let auth_safe_content = pfx.auth_safe.content.value();
-    let (safe_der, mac_message) = if pfx.auth_safe.content_type == ID_DATA {
-        let octets = OctetString::from_der(auth_safe_content)
-            .map_err(|_| SmimeFailure::CertificateInvalid)?;
+    // `ContentInfo.content` is the inner value of the `[0] EXPLICIT` field.
+    // `to_der()` restores tag and length: for `id-data` it is an OCTET STRING
+    // whose payload is the DER-encoded `AuthenticatedSafe`; for
+    // `id-encryptedData` it is the `EncryptedData` SEQUENCE.
+    let auth_safe_der = pfx
+        .auth_safe
+        .content
+        .to_der()
+        .map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let (authenticated_safe_der, mac_message) = if pfx.auth_safe.content_type == ID_DATA {
+        let octets =
+            OctetString::from_der(&auth_safe_der).map_err(|_| SmimeFailure::CertificateInvalid)?;
         let payload = octets.as_bytes().to_vec();
         (payload.clone(), payload)
     } else if pfx.auth_safe.content_type == ID_ENCRYPTED_DATA {
-        let encrypted = EncryptedDataContent::from_der(auth_safe_content)
+        let encrypted = EncryptedDataContent::from_der(&auth_safe_der)
             .map_err(|_| SmimeFailure::CertificateInvalid)?;
         let plaintext = decrypt_pbes2(&encrypted.info, password)?;
         (plaintext.clone(), plaintext)
@@ -82,40 +89,68 @@ pub(crate) fn parse(der: &[u8], password: &[u8]) -> Result<PfxArchive, SmimeFail
         )?;
     }
 
-    let bags = SafeContents::from_der(&safe_der).map_err(|_| SmimeFailure::CertificateInvalid)?;
-    collect_bags(bags, password)
+    // AuthenticatedSafe ::= SEQUENCE OF ContentInfo. Each entry carries one
+    // SafeContents, either in the clear (`id-data`, an OCTET STRING) or
+    // encrypted with PBES2 (`id-encryptedData`).
+    let containers = Vec::<ContentInfo>::from_der(&authenticated_safe_der)
+        .map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let mut archives: Vec<SafeContents> = Vec::new();
+    for container in containers {
+        let content_der = container
+            .content
+            .to_der()
+            .map_err(|_| SmimeFailure::CertificateInvalid)?;
+        let bags_der = if container.content_type == ID_DATA {
+            let octets = OctetString::from_der(&content_der)
+                .map_err(|_| SmimeFailure::CertificateInvalid)?;
+            octets.as_bytes().to_vec()
+        } else if container.content_type == ID_ENCRYPTED_DATA {
+            let encrypted = EncryptedDataContent::from_der(&content_der)
+                .map_err(|_| SmimeFailure::CertificateInvalid)?;
+            decrypt_pbes2(&encrypted.info, password)?
+        } else {
+            return Err(SmimeFailure::UnsupportedAlgorithm);
+        };
+        let bags =
+            SafeContents::from_der(&bags_der).map_err(|_| SmimeFailure::CertificateInvalid)?;
+        archives.push(bags);
+    }
+    collect_bags(archives, password)
 }
 
 /// Walks safe bags into a leaf certificate, its chain, and one private key.
-fn collect_bags(bags: SafeContents, password: &[u8]) -> Result<PfxArchive, SmimeFailure> {
+fn collect_bags(archives: Vec<SafeContents>, password: &[u8]) -> Result<PfxArchive, SmimeFailure> {
     let mut leaf: Option<Certificate> = None;
     let mut chain: Vec<Certificate> = Vec::new();
     let mut private_key: Option<SmimePrivateKey> = None;
-    for bag in bags {
-        // `SafeBag.bag_value` stores the complete `[0] EXPLICIT` TLV produced
-        // by the `pkcs12` decoder; unwrap it to the inner bag TLV.
-        let value = bag_value_tlv(&bag.bag_value)?;
-        match bag.bag_id {
-            CERT_BAG => {
-                if let Some(certificate) = parse_certificate_bag(value)? {
-                    if leaf.is_none() {
-                        leaf = Some(certificate);
-                    } else {
-                        chain.push(certificate);
+    for bags in archives {
+        for bag in bags {
+            // `SafeBag.bag_value` stores the complete `[0] EXPLICIT` TLV
+            // produced by the `pkcs12` decoder; unwrap it to the inner bag TLV.
+            let value = bag_value_tlv(&bag.bag_value)?;
+            match bag.bag_id {
+                CERT_BAG => {
+                    if let Some(certificate) = parse_certificate_bag(value)? {
+                        if leaf.is_none() {
+                            leaf = Some(certificate);
+                        } else {
+                            chain.push(certificate);
+                        }
                     }
                 }
-            }
-            KEY_BAG => {
-                if let Ok(info) = pkcs8::PrivateKeyInfo::from_der(value) {
-                    private_key = Some(SmimePrivateKey::from_pkcs8(&info).map_err(map_key_error)?);
+                KEY_BAG => {
+                    if let Ok(info) = pkcs8::PrivateKeyInfo::from_der(value) {
+                        private_key =
+                            Some(SmimePrivateKey::from_pkcs8(&info).map_err(map_key_error)?);
+                    }
                 }
+                SHROUDED_KEY_BAG => {
+                    private_key = Some(decrypt_shrouded_key(value, password)?);
+                }
+                // Nested safe contents are rare; ignore them rather than risk
+                // attributing a key to the wrong certificate.
+                _ => {}
             }
-            SHROUDED_KEY_BAG => {
-                private_key = Some(decrypt_shrouded_key(value, password)?);
-            }
-            // Nested safe contents are rare; ignore them rather than risk
-            // attributing a key to the wrong certificate.
-            _ => {}
         }
     }
     let leaf = leaf.ok_or(SmimeFailure::CertificateMissing)?;
@@ -228,14 +263,14 @@ fn verify_mac(
     bmp_password.extend_from_slice(&[0, 0]);
 
     let computed = match digest_info.algorithm.oid {
-        HMAC_SHA1 => {
+        HMAC_SHA1 | SHA1 => {
             let key = derive_key::<Sha1>(&bmp_password, salt, Pkcs12KeyType::Mac, iterations, 20);
             let mut mac =
                 Hmac::<Sha1>::new_from_slice(&key).map_err(|_| SmimeFailure::CertificateInvalid)?;
             mac.update(authenticated_safe);
             mac.finalize().into_bytes().to_vec()
         }
-        HMAC_SHA256 => {
+        HMAC_SHA256 | const_oid::db::rfc5912::ID_SHA_256 => {
             let key = derive_key::<Sha256>(&bmp_password, salt, Pkcs12KeyType::Mac, iterations, 32);
             let mut mac = Hmac::<Sha256>::new_from_slice(&key)
                 .map_err(|_| SmimeFailure::CertificateInvalid)?;

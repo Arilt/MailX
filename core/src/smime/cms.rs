@@ -14,7 +14,7 @@ use cms::enveloped_data::{
     EnvelopedData, KeyTransRecipientInfo, RecipientIdentifier, RecipientInfo,
 };
 use cms::signed_data::{EncapsulatedContentInfo, SignedData, SignerIdentifier, SignerInfo};
-use der::asn1::AnyRef;
+use der::asn1::{AnyRef, OctetString};
 use der::{Decode, Encode};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use signature::Verifier;
@@ -133,18 +133,25 @@ pub(crate) fn sign_detached(
     signed
         .add_digest_algorithm(digest_algorithm)
         .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?;
-    signed
-        .add_certificate(CertificateChoices::Certificate(identity.leaf.clone()))
-        .map_err(|_| SmimeFailure::CertificateInvalid)?;
-    for certificate in &identity.chain {
-        signed
-            .add_certificate(CertificateChoices::Certificate(certificate.clone()))
-            .map_err(|_| SmimeFailure::CertificateInvalid)?;
-    }
+    // A CMS CertificateSet is a DER SET OF: adding the same certificate twice
+    // (for example a chain passed alongside an identity's own chain) is invalid.
+    let mut embedded = Vec::new();
+    embedded.push(identity.leaf.clone());
+    embedded.extend(identity.chain.iter().cloned());
     for bytes in chain {
-        let parsed = Certificate::from_der(bytes).map_err(|_| SmimeFailure::CertificateInvalid)?;
+        embedded.push(Certificate::from_der(bytes).map_err(|_| SmimeFailure::CertificateInvalid)?);
+    }
+    let mut seen = Vec::new();
+    for certificate in embedded {
+        let der = certificate
+            .to_der()
+            .map_err(|_| SmimeFailure::CertificateInvalid)?;
+        if seen.contains(&der) {
+            continue;
+        }
+        seen.push(der);
         signed
-            .add_certificate(CertificateChoices::Certificate(parsed))
+            .add_certificate(CertificateChoices::Certificate(certificate))
             .map_err(|_| SmimeFailure::CertificateInvalid)?;
     }
     signed
@@ -170,7 +177,12 @@ pub(crate) fn verify_detached(
     if parsed.content_type != const_oid::db::rfc5911::ID_SIGNED_DATA {
         return SmimeSignatureStatus::Unsupported;
     }
-    let Ok(signed) = SignedData::from_der(parsed.content.value()) else {
+    // `parsed.content` is an `Any` holding the full SignedData TLV; `value()`
+    // would only return its inner bytes without tag and length.
+    let Ok(content_der) = parsed.content.to_der() else {
+        return SmimeSignatureStatus::Unsupported;
+    };
+    let Ok(signed) = SignedData::from_der(&content_der) else {
         return SmimeSignatureStatus::Unsupported;
     };
     let embedded = embedded_certificates(&signed);
@@ -257,20 +269,40 @@ fn signer_certificate(signed: &SignedData, embedded: &[Certificate]) -> Option<C
 /// RFC 5652 § 5.4: when signed attributes are present the signature covers
 /// their DER encoding as a SET OF; otherwise it covers the content itself.
 fn verify_signer(signer_info: &SignerInfo, signer: &Certificate, content: &[u8]) -> bool {
-    let Some(signed_attributes) = signer_info.signed_attrs.as_ref() else {
+    let signature = signer_info.signature.as_bytes();
+    let public_key = &signer.tbs_certificate.subject_public_key_info;
+    let Some(digest) = digest_from_oid(&signer_info.digest_alg.oid) else {
         return false;
     };
+    let Some(signed_attributes) = signer_info.signed_attrs.as_ref() else {
+        // Without signed attributes the signature covers the content itself.
+        return verify_raw(public_key, digest, content, signature);
+    };
+    // RFC 5652 §5.4: the signed attributes carry a messageDigest attribute
+    // that commits to the content; the signature alone would validate even
+    // when the content was swapped or modified.
+    let expected_digest = digest_bytes(digest, content);
+    let mut digest_matches = false;
+    for attribute in signed_attributes.iter() {
+        if attribute.oid != const_oid::db::rfc5911::ID_MESSAGE_DIGEST {
+            continue;
+        }
+        for value in attribute.values.iter() {
+            let any = AnyRef::from(value);
+            if let Ok(octets) = any.decode_as::<der::asn1::OctetStringRef<'_>>()
+                && octets.as_bytes() == expected_digest.as_slice()
+            {
+                digest_matches = true;
+            }
+        }
+    }
+    if !digest_matches {
+        return false;
+    }
     let Ok(encoded) = signed_attributes.to_der() else {
         return false;
     };
-    let signature = signer_info.signature.as_bytes();
-    let public_key = &signer.tbs_certificate.subject_public_key_info;
-    let digest = digest_from_oid(&signer_info.digest_alg.oid);
-    let Some(digest) = digest else {
-        return false;
-    };
     verify_raw(public_key, digest, &encoded, signature)
-        || verify_raw(public_key, digest, content, signature)
 }
 
 /// Verifies a signature with the algorithm named by the certificate's key.
@@ -493,9 +525,19 @@ pub(crate) fn encrypt(
     let enveloped = builder
         .build_with_rng(&mut rand::thread_rng())
         .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?;
-    enveloped
+    // The builder returns the bare `EnvelopedData`; S/MIME expects it wrapped
+    // in a `ContentInfo` with content type `id-envelopedData`.
+    let enveloped_der = enveloped
         .to_der()
-        .map_err(|_| SmimeFailure::UnsupportedAlgorithm)
+        .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?;
+    let content =
+        der::asn1::Any::from_der(&enveloped_der).map_err(|_| SmimeFailure::UnsupportedAlgorithm)?;
+    ContentInfo {
+        content_type: const_oid::db::rfc5911::ID_ENVELOPED_DATA,
+        content,
+    }
+    .to_der()
+    .map_err(|_| SmimeFailure::UnsupportedAlgorithm)
 }
 
 /// Decrypts a CMS EnvelopedData with any of the supplied identities.
@@ -507,8 +549,11 @@ pub(crate) fn decrypt(
     if parsed.content_type != const_oid::db::rfc5911::ID_ENVELOPED_DATA {
         return Err(SmimeFailure::InvalidMime);
     }
-    let enveloped =
-        EnvelopedData::from_der(parsed.content.value()).map_err(|_| SmimeFailure::InvalidMime)?;
+    let content_der = parsed
+        .content
+        .to_der()
+        .map_err(|_| SmimeFailure::InvalidMime)?;
+    let enveloped = EnvelopedData::from_der(&content_der).map_err(|_| SmimeFailure::InvalidMime)?;
     let Some(encrypted_content) = enveloped.encrypted_content.encrypted_content.as_ref() else {
         return Err(SmimeFailure::DecryptFailed);
     };
@@ -519,11 +564,30 @@ pub(crate) fn decrypt(
         const_oid::db::rfc5911::ID_AES_256_CBC => (32_usize, 16_usize),
         _ => return Err(SmimeFailure::UnsupportedAlgorithm),
     };
-    let ciphertext = encrypted_content.as_bytes();
-    if ciphertext.len() < iv_len {
+    // RFC 3560 / RFC 5751: the AES-CBC IV travels in the content-encryption
+    // algorithm parameters as an OCTET STRING, not prefixed to the ciphertext.
+    let iv = match enveloped
+        .encrypted_content
+        .content_enc_alg
+        .parameters
+        .as_ref()
+    {
+        Some(parameters) => {
+            let parameters_der = parameters.to_der().map_err(|_| SmimeFailure::InvalidMime)?;
+            OctetString::from_der(&parameters_der)
+                .map_err(|_| SmimeFailure::InvalidMime)?
+                .as_bytes()
+                .to_vec()
+        }
+        None => return Err(SmimeFailure::InvalidMime),
+    };
+    if iv.len() != iv_len {
+        return Err(SmimeFailure::InvalidMime);
+    }
+    let body = encrypted_content.as_bytes();
+    if body.is_empty() || body.len() % 16 != 0 {
         return Err(SmimeFailure::DecryptFailed);
     }
-    let (iv, body) = ciphertext.split_at(iv_len);
     for (identity, private_key) in identities {
         let Some(content_key) = recover_content_key(&enveloped, identity, private_key) else {
             continue;
@@ -531,7 +595,7 @@ pub(crate) fn decrypt(
         if content_key.len() != key_len {
             continue;
         }
-        if let Some(plaintext) = aes_cbc_decrypt(&content_key, iv, body) {
+        if let Some(plaintext) = aes_cbc_decrypt(&content_key, &iv, body) {
             return Ok(plaintext);
         }
     }

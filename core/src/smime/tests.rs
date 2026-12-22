@@ -167,7 +167,13 @@ fn expired_certificates_are_reported_separately_from_invalid_signatures() {
 
 /// Builds a self-signed certificate whose validity window is already over.
 fn expired_certificate() -> LoadedCertificate {
-    let mut params = rcgen::CertificateParams::new(vec!["expired@example.com".to_owned()]).unwrap();
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "expired@example.com");
+    params.subject_alt_names = vec![rcgen::SanType::Rfc822Name(
+        "expired@example.com".try_into().expect("valid IA5String"),
+    )];
     // The default validity starts now; move it into the past.
     let not_before = rcgen::date_time_ymd(2020, 1, 1);
     let not_after = rcgen::date_time_ymd(2021, 1, 1);
