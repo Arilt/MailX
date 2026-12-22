@@ -1,5 +1,5 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
-use der::{Decode, DecodePem};
+use der::{Decode, DecodePem, Encode};
 use x509_cert::Certificate;
 
 use super::certificate::LoadedCertificate;
@@ -176,12 +176,13 @@ fn expired_certificate() -> LoadedCertificate {
     let key = rcgen::KeyPair::generate().unwrap();
     let certificate = params.self_signed(&key).unwrap();
     let leaf = Certificate::from_der(certificate.der().as_ref()).unwrap();
+    let key_der = key.serialize_der();
     LoadedCertificate {
         leaf,
         chain: Vec::new(),
         private_key: Some(
             super::key::SmimePrivateKey::from_pkcs8(
-                &pkcs8::PrivateKeyInfo::try_from(key.serialize_der()).unwrap(),
+                &pkcs8::PrivateKeyInfo::try_from(key_der.as_slice()).unwrap(),
             )
             .unwrap(),
         ),
