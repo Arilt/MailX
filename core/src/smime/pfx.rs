@@ -311,7 +311,9 @@ fn decrypt_legacy_pbe(
         _ => return Err(SmimeFailure::UnsupportedAlgorithm),
     };
     let params = params.ok_or(SmimeFailure::CertificateInvalid)?;
-    let params_der = params.to_der().map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let params_der = params
+        .to_der()
+        .map_err(|_| SmimeFailure::CertificateInvalid)?;
     let pbe =
         Pkcs12PbeParams::from_der(&params_der).map_err(|_| SmimeFailure::UnsupportedAlgorithm)?;
     if pbe.iterations <= 0 {
@@ -363,8 +365,8 @@ fn decrypt_shrouded_key(value: &[u8], password: &[u8]) -> Result<SmimePrivateKey
         .to_der()
         .map_err(|_| SmimeFailure::CertificateInvalid)?;
     let document = decrypt_algorithm(&algorithm_der, encrypted.encrypted_data, password)?;
-    let info = pkcs8::PrivateKeyInfo::from_der(&document)
-        .map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let info =
+        pkcs8::PrivateKeyInfo::from_der(&document).map_err(|_| SmimeFailure::CertificateInvalid)?;
     SmimePrivateKey::from_pkcs8(&info).map_err(map_key_error)
 }
 

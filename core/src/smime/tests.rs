@@ -88,19 +88,17 @@ fn legacy_3des_p12_archives_import() {
     .unwrap();
     pfx.check_private_key().unwrap();
     assert_eq!(pfx.email_addresses(), vec!["lin@example.com"]);
-    assert!(
-        matches!(
-            load(SmimeKeySource {
-                name: "legacy-3des".into(),
-                format: None,
-                certificate_base64: STANDARD.encode(LEGACY_3DES_PFX),
-                private_key_base64: None,
-                password: Some(crate::secrets::SecretValue::new("wrong".into())),
-                trust_ca: false,
-            }),
-            Err(super::types::SmimeFailure::WrongPassword)
-        )
-    );
+    assert!(matches!(
+        load(SmimeKeySource {
+            name: "legacy-3des".into(),
+            format: None,
+            certificate_base64: STANDARD.encode(LEGACY_3DES_PFX),
+            private_key_base64: None,
+            password: Some(crate::secrets::SecretValue::new("wrong".into())),
+            trust_ca: false,
+        }),
+        Err(super::types::SmimeFailure::WrongPassword)
+    ));
 }
 
 #[test]
