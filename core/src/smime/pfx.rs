@@ -2,8 +2,9 @@
 //!
 //! The `pkcs12` crate supplies the ASN.1 structures and the RFC 7292 KDF,
 //! while password-based encryption is delegated to `pkcs5` (PBES2) and
-//! `pkcs8` (shrouded key bags), both pure Rust. Legacy RC2/RC4 archives are
-//! rejected rather than silently mis-parsed.
+//! `des`/`cbc` (RFC 7292 PBES1 3DES), all pure Rust. Legacy RC2/RC4 archives
+//! are rejected rather than silently mis-parsed.
+use cbc02::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 use cms::content_info::ContentInfo;
 use cms::enveloped_data::EncryptedContentInfo;
 use const_oid::ObjectIdentifier;
@@ -15,11 +16,12 @@ use hmac::{Hmac, Mac};
 use pkcs8::EncryptedPrivateKeyInfo;
 use pkcs12::cert_type::CertBag;
 use pkcs12::digest_info::DigestInfo;
-use pkcs12::kdf::{Pkcs12KeyType, derive_key};
+use pkcs12::kdf::{Pkcs12KeyType, derive_key, derive_key_utf8};
 use pkcs12::pfx::Pfx;
 use pkcs12::safe_bag::SafeContents;
 use sha1::Sha1;
 use sha2::Sha256;
+use spki::AlgorithmIdentifierRef;
 use subtle::ConstantTimeEq;
 use x509_cert::Certificate;
 
@@ -41,6 +43,11 @@ const HMAC_SHA1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549
 const HMAC_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.2.9");
 /// Some PKCS#12 writers (including OpenSSL) name the digest OID directly.
 const SHA1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.14.3.2.26");
+/// RFC 7292 Appendix B.1: `pbeWithSHAAnd3-KeyTripleDES-CBC` and
+/// `pbeWithSHAAnd2-KeyTripleDES-CBC`, the default for many Windows/Outlook
+/// `.p12` exports.
+const PBE_SHA1_3DES: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.12.1.3");
+const PBE_SHA1_2DES: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.12.1.4");
 
 /// The contents of a parsed PFX archive.
 pub(crate) struct PfxArchive {
@@ -247,32 +254,118 @@ impl FixedTag for EncryptedDataContent {
     const TAG: Tag = Tag::Sequence;
 }
 
-/// Decrypts a PBES2-protected blob using `pkcs5`, avoiding hand-rolled KDF/CBC.
+/// RFC 7292 Appendix B.1 `PbeParameter ::= SEQUENCE { salt OCTET STRING, iterations INTEGER }`.
+struct Pkcs12PbeParams {
+    salt: Vec<u8>,
+    iterations: i32,
+}
+
+impl<'a> DecodeValue<'a> for Pkcs12PbeParams {
+    fn decode_value<R: Reader<'a>>(reader: &mut R, header: Header) -> der::Result<Self> {
+        reader.read_nested(header.length, |reader| {
+            let salt = reader.decode::<OctetString>()?.as_bytes().to_vec();
+            let iterations = reader.decode::<i32>()?;
+            Ok(Self { salt, iterations })
+        })
+    }
+}
+
+impl FixedTag for Pkcs12PbeParams {
+    const TAG: Tag = Tag::Sequence;
+}
+
+/// Decrypts either PBES2 (`pkcs5`) or RFC 7292 PBES1 3DES-CBC encrypted bags.
+fn decrypt_algorithm(
+    algorithm_der: &[u8],
+    ciphertext: &[u8],
+    password: &[u8],
+) -> Result<Vec<u8>, SmimeFailure> {
+    let algorithm = AlgorithmIdentifierRef::from_der(algorithm_der)
+        .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?;
+    if matches!(algorithm.oid, PBE_SHA1_3DES | PBE_SHA1_2DES) {
+        return decrypt_legacy_pbe(
+            algorithm.oid,
+            algorithm.parameters.as_ref(),
+            ciphertext,
+            password,
+        );
+    }
+    let scheme = pkcs5::EncryptionScheme::try_from(algorithm_der)
+        .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?;
+    scheme
+        .decrypt(password, ciphertext)
+        .map_err(|_| SmimeFailure::WrongPassword)
+}
+
+/// Decrypts an RFC 7292 Appendix B.2 3DES-CBC encrypted bag using the PKCS#12
+/// BMPString KDF for both the key and the 8-byte IV.
+fn decrypt_legacy_pbe(
+    oid: ObjectIdentifier,
+    params: Option<&AnyRef<'_>>,
+    ciphertext: &[u8],
+    password: &[u8],
+) -> Result<Vec<u8>, SmimeFailure> {
+    let (key_len, two_key) = match oid {
+        PBE_SHA1_3DES => (24, false),
+        PBE_SHA1_2DES => (16, true),
+        _ => return Err(SmimeFailure::UnsupportedAlgorithm),
+    };
+    let params = params.ok_or(SmimeFailure::CertificateInvalid)?;
+    let params_der = params.to_der().map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let pbe =
+        Pkcs12PbeParams::from_der(&params_der).map_err(|_| SmimeFailure::UnsupportedAlgorithm)?;
+    if pbe.iterations <= 0 {
+        return Err(SmimeFailure::UnsupportedAlgorithm);
+    }
+    let password = std::str::from_utf8(password).map_err(|_| SmimeFailure::WrongPassword)?;
+    let key = derive_key_utf8::<Sha1>(
+        password,
+        &pbe.salt,
+        Pkcs12KeyType::EncryptionKey,
+        pbe.iterations,
+        key_len,
+    );
+    let iv = derive_key_utf8::<Sha1>(password, &pbe.salt, Pkcs12KeyType::Iv, pbe.iterations, 8);
+    let plaintext = if two_key {
+        cbc02::Decryptor::<des::TdesEde2>::new_from_slices(&key, &iv)
+            .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?
+            .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
+    } else {
+        cbc02::Decryptor::<des::TdesEde3>::new_from_slices(&key, &iv)
+            .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?
+            .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
+    };
+    plaintext.map_err(|_| SmimeFailure::WrongPassword)
+}
+
+/// Decrypts the `EncryptedData` content info used by PKCS#12 bags.
 fn decrypt_pbes2(info: &EncryptedContentInfo, password: &[u8]) -> Result<Vec<u8>, SmimeFailure> {
     let algorithm_der = info
         .content_enc_alg
         .to_der()
         .map_err(|_| SmimeFailure::CertificateInvalid)?;
-    let scheme = pkcs5::EncryptionScheme::try_from(algorithm_der.as_slice())
-        .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?;
     let ciphertext = info
         .encrypted_content
         .as_ref()
         .ok_or(SmimeFailure::CertificateInvalid)?
         .as_bytes();
-    scheme
-        .decrypt(password, ciphertext)
-        .map_err(|_| SmimeFailure::WrongPassword)
+    decrypt_algorithm(&algorithm_der, ciphertext, password)
 }
 
 /// Decrypts a `pkcs8ShroudedKeyBag` – an encrypted PKCS#8 PrivateKeyInfo.
 fn decrypt_shrouded_key(value: &[u8], password: &[u8]) -> Result<SmimePrivateKey, SmimeFailure> {
     let encrypted =
         EncryptedPrivateKeyInfo::from_der(value).map_err(|_| SmimeFailure::CertificateInvalid)?;
-    let document = encrypted
-        .decrypt(password)
-        .map_err(|_| SmimeFailure::WrongPassword)?;
-    let info = pkcs8::PrivateKeyInfo::from_der(document.as_bytes())
+    let algorithm_der = encrypted
+        .encryption_algorithm
+        .to_der()
+        .map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let document = decrypt_algorithm(
+        &algorithm_der,
+        encrypted.encrypted_data.as_bytes(),
+        password,
+    )?;
+    let info = pkcs8::PrivateKeyInfo::from_der(&document)
         .map_err(|_| SmimeFailure::CertificateInvalid)?;
     SmimePrivateKey::from_pkcs8(&info).map_err(map_key_error)
 }
