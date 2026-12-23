@@ -5,8 +5,10 @@
 //! desktop, mobile and server builds keep the zero-native-toolchain boundary
 //! described in `docs/architecture/openpgp.md`.
 use base64::{Engine, engine::general_purpose::STANDARD};
+use cms::content_info::ContentInfo;
 use der::asn1::Utf8StringRef;
 use der::{Decode, Encode};
+use pkcs12::pfx::Pfx;
 use x509_cert::Certificate;
 use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::{ExtendedKeyUsage, KeyUsage};
@@ -23,6 +25,49 @@ pub(crate) struct LoadedCertificate {
     pub leaf: Certificate,
     pub chain: Vec<Certificate>,
     pub private_key: Option<SmimePrivateKey>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetectedFormat {
+    Pem,
+    Der,
+    Pfx,
+    Pkcs7,
+}
+
+/// Detects the container from its bytes rather than trusting a filename
+/// extension. PEM is checked first because it is textual; PKCS#7 and PKCS#12
+/// are both DER ContentInfo wrappers and are distinguished by their content
+/// type. A final DER parse covers ordinary X.509 certificates.
+fn detect_format(bytes: &[u8]) -> DetectedFormat {
+    const PEM_MARKERS: &[&[u8]] = &[
+        b"-----BEGIN CERTIFICATE-----",
+        b"-----BEGIN PRIVATE KEY-----",
+        b"-----BEGIN ENCRYPTED PRIVATE KEY-----",
+    ];
+    if PEM_MARKERS
+        .iter()
+        .any(|marker| bytes.windows(marker.len()).any(|window| window == *marker))
+    {
+        return DetectedFormat::Pem;
+    }
+    if bytes
+        .windows(b"-----BEGIN PKCS7-----".len())
+        .any(|window| window == b"-----BEGIN PKCS7-----")
+    {
+        return DetectedFormat::Pkcs7;
+    }
+    if let Ok(content) = ContentInfo::from_der(bytes) {
+        if content.content_type == const_oid::db::rfc5911::ID_SIGNED_DATA {
+            return DetectedFormat::Pkcs7;
+        }
+        if Pfx::from_der(bytes).is_ok() {
+            return DetectedFormat::Pfx;
+        }
+    } else if Pfx::from_der(bytes).is_ok() {
+        return DetectedFormat::Pfx;
+    }
+    DetectedFormat::Der
 }
 
 /// The instant used for validity checks.
@@ -322,39 +367,52 @@ pub(crate) fn load(source: &SmimeKeySource) -> Result<LoadedCertificate, SmimeFa
             .as_ref()
             .map_or_else(String::new, |p| p.expose_secret().to_owned()),
     );
-    let mut chain = match source.format {
-        SmimeCredentialFormat::Pfx => {
+    let format = match source.format {
+        Some(SmimeCredentialFormat::Pfx) => DetectedFormat::Pfx,
+        Some(SmimeCredentialFormat::Pem) => DetectedFormat::Pem,
+        Some(SmimeCredentialFormat::Der) => DetectedFormat::Der,
+        None => detect_format(&encoded),
+    };
+    let (leaf, chain, private_key) = match format {
+        DetectedFormat::Pfx => {
             let archive = super::pfx::parse(&encoded, password.as_bytes())?;
-            let mut chain = vec![archive.leaf];
-            chain.extend(archive.chain);
-            chain
+            if archive.chain.len() > MAX_SMIME_CERT_CHAIN {
+                return Err(SmimeFailure::CertificateInvalid);
+            }
+            (archive.leaf, archive.chain, archive.private_key)
         }
-        SmimeCredentialFormat::Pem => {
-            let certificates = parse_pem_chain(&encoded)?;
+        DetectedFormat::Pem => {
+            let mut certificates = parse_pem_chain(&encoded)?;
             if certificates.len() > MAX_SMIME_CERT_CHAIN {
                 return Err(SmimeFailure::CertificateInvalid);
             }
-            certificates
+            let leaf = certificates.remove(0);
+            let private_key = match key_bytes {
+                Some(bytes) => Some(parse_private_key(&bytes, password.as_bytes())?),
+                None => match parse_private_key(&encoded, password.as_bytes()) {
+                    Ok(key) => Some(key),
+                    Err(SmimeFailure::WrongPassword) => return Err(SmimeFailure::WrongPassword),
+                    Err(_) => None,
+                },
+            };
+            (leaf, certificates, private_key)
         }
-        SmimeCredentialFormat::Der => vec![parse_certificate(&encoded)?],
-    };
-    let leaf = chain.remove(0);
-    let private_key = match source.format {
-        SmimeCredentialFormat::Pfx => {
-            let archive = super::pfx::parse(&encoded, password.as_bytes())?;
-            archive.private_key
+        DetectedFormat::Der => {
+            let leaf = parse_certificate(&encoded)?;
+            let private_key = key_bytes
+                .map(|bytes| parse_private_key(&bytes, password.as_bytes()))
+                .transpose()?;
+            (leaf, Vec::new(), private_key)
         }
-        SmimeCredentialFormat::Pem => match key_bytes {
-            Some(bytes) => Some(parse_private_key(&bytes, password.as_bytes())?),
-            None => match parse_private_key(&encoded, password.as_bytes()) {
-                Ok(key) => Some(key),
-                Err(SmimeFailure::WrongPassword) => return Err(SmimeFailure::WrongPassword),
-                Err(_) => None,
-            },
-        },
-        SmimeCredentialFormat::Der => key_bytes
-            .map(|bytes| parse_private_key(&bytes, password.as_bytes()))
-            .transpose()?,
+        DetectedFormat::Pkcs7 => {
+            let pem_der = pem_block(&encoded, "PKCS7");
+            let (leaf, chain) =
+                super::cms::certificates_from_pkcs7(pem_der.as_deref().unwrap_or(&encoded))?;
+            if chain.len() > MAX_SMIME_CERT_CHAIN {
+                return Err(SmimeFailure::CertificateInvalid);
+            }
+            (leaf, chain, None)
+        }
     };
     let loaded = LoadedCertificate {
         leaf,

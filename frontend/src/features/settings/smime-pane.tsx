@@ -11,10 +11,9 @@ import { Button } from '@/components/ui/button'
 import { ErrorNotice } from '@/components/error-notice'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { toast } from '@/components/ui/toast'
-import type { SmimeCertificateInfo, SmimeCredentialFormat } from '@/generated/accounts'
+import type { SmimeCertificateInfo } from '@/generated/accounts'
 import type { MailxClient } from '@/lib/mailx-client'
 import { smimeKeys } from '@/lib/query-client'
 import { SettingsGroup, SettingsLoadError } from './settings-layout'
@@ -27,15 +26,29 @@ async function fileBase64(file: File): Promise<string> {
   return btoa(binary)
 }
 
+type CertificateFileKind = 'pfx' | 'pkcs7' | 'pem' | 'der' | 'unknown'
+
+function certificateFileKind(file: File | null): CertificateFileKind {
+  if (!file) return 'unknown'
+  const extension = file.name.split('.').pop()?.toLowerCase() ?? ''
+  if (extension === 'pfx' || extension === 'p12') return 'pfx'
+  if (extension === 'p7s' || extension === 'p7b' || extension === 'p7c') return 'pkcs7'
+  if (extension === 'der' || extension === 'cer') return 'der'
+  if (extension === 'pem' || extension === 'crt' || extension === 'key') return 'pem'
+  return 'unknown'
+}
+
 export function SmimePane({ client }: { client: MailxClient }) {
   useTranslation()
   const queryClient = useQueryClient()
   const query = useQuery({ queryKey: smimeKeys.state, queryFn: () => client.smimeState() })
   const [name, setName] = useState('')
-  const [format, setFormat] = useState<SmimeCredentialFormat>('pem')
   const [trustCa, setTrustCa] = useState(false)
   const [password, setPassword] = useState('')
   const [certificate, setCertificate] = useState<File | null>(null)
+  const fileKind = certificateFileKind(certificate)
+  const publicOnly = fileKind === 'pkcs7'
+  const pfx = fileKind === 'pfx'
   const [privateKey, setPrivateKey] = useState<File | null>(null)
   const [removing, setRemoving] = useState<SmimeCertificateInfo | null>(null)
   const certificateInput = useRef<HTMLInputElement>(null)
@@ -46,10 +59,9 @@ export function SmimePane({ client }: { client: MailxClient }) {
       if (!certificate) throw new Error('missing certificate')
       return client.importSmimeCertificate({ source: {
         name: name.trim() || certificate.name,
-        format,
         certificateBase64: await fileBase64(certificate),
-        ...(privateKey ? { privateKeyBase64: await fileBase64(privateKey) } : {}),
-        password: password || null,
+        ...(privateKey && !pfx && !publicOnly ? { privateKeyBase64: await fileBase64(privateKey) } : {}),
+        password: !publicOnly && password ? password : null,
         trustCa,
       } })
     },
@@ -81,36 +93,27 @@ export function SmimePane({ client }: { client: MailxClient }) {
             <Label htmlFor="smime-name">{t('settings:smime.name')}</Label>
             <Input id="smime-name" value={name} onChange={(event) => setName(event.target.value)} maxLength={120} />
           </div>
-          <div className="space-y-2">
-            <Label htmlFor="smime-format">{t('settings:smime.format')}</Label>
-            <Select value={format} onValueChange={(value: string | null) => {
-              if (!value) return
-              setFormat(value as SmimeCredentialFormat); setCertificate(null); setPrivateKey(null); setPassword('')
-              if (certificateInput.current) certificateInput.current.value = ''
-              if (keyInput.current) keyInput.current.value = ''
-            }}>
-              <SelectTrigger id="smime-format"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="pem">PEM</SelectItem>
-                <SelectItem value="der">DER</SelectItem>
-                <SelectItem value="pfx">PFX / P12</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
+          <p className="text-sm text-muted-foreground sm:col-span-2">{t('settings:smime.autoDetectHint')}</p>
           <label className="flex items-center gap-2 self-end pb-2 text-sm">
             <Switch checked={trustCa} onCheckedChange={(checked) => { setTrustCa(checked); setPrivateKey(null); setPassword(''); if (keyInput.current) keyInput.current.value = '' }} /> {t('settings:smime.trustCa')}
           </label>
           <div className="space-y-2">
             <Label htmlFor="smime-certificate">{t('settings:smime.certificate')}</Label>
-            <Input ref={certificateInput} id="smime-certificate" type="file" accept={format === 'pfx' ? '.pfx,.p12' : format === 'der' ? '.der,.cer' : '.pem,.crt'} onChange={(event) => setCertificate(event.target.files?.[0] ?? null)} />
+            <Input ref={certificateInput} id="smime-certificate" type="file" accept=".pem,.crt,.cer,.der,.pfx,.p12,.p7s,.p7b,.p7c" onChange={(event) => {
+              setCertificate(event.target.files?.[0] ?? null)
+              setPrivateKey(null)
+              setPassword('')
+              if (keyInput.current) keyInput.current.value = ''
+            }} />
+            {certificate && <p className="text-xs text-muted-foreground">{t(`settings:smime.detected_${fileKind}`)}</p>}
           </div>
-          {format !== 'pfx' && !trustCa && (
+          {!pfx && !publicOnly && !trustCa && (
             <div className="space-y-2">
               <Label htmlFor="smime-key">{t('settings:smime.privateKey')}</Label>
-              <Input ref={keyInput} id="smime-key" type="file" accept={format === 'der' ? '.der,.key' : '.pem,.key'} onChange={(event) => setPrivateKey(event.target.files?.[0] ?? null)} />
+              <Input ref={keyInput} id="smime-key" type="file" accept=".pem,.key,.der" onChange={(event) => setPrivateKey(event.target.files?.[0] ?? null)} />
             </div>
           )}
-          {format !== 'der' && !trustCa && (
+          {!publicOnly && !trustCa && (
             <div className="space-y-2">
               <Label htmlFor="smime-password">{t('settings:smime.password')}</Label>
               <Input id="smime-password" type="password" autoComplete="off" value={password} onChange={(event) => setPassword(event.target.value)} />

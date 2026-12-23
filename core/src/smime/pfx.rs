@@ -119,10 +119,14 @@ pub(crate) fn parse(der: &[u8], password: &[u8]) -> Result<PfxArchive, SmimeFail
 }
 
 /// Walks safe bags into a leaf certificate, its chain, and one private key.
+///
+/// PKCS#12 producers do not guarantee that the leaf certificate is the first
+/// certificate bag. Select the certificate matching the private key instead of
+/// relying on bag order; otherwise a chain-first archive is rejected as a
+/// certificate/private-key mismatch even though the password is correct.
 fn collect_bags(archives: Vec<SafeContents>, password: &[u8]) -> Result<PfxArchive, SmimeFailure> {
-    let mut leaf: Option<Certificate> = None;
-    let mut chain: Vec<Certificate> = Vec::new();
-    let mut private_key: Option<SmimePrivateKey> = None;
+    let mut certificates = Vec::new();
+    let mut private_keys = Vec::new();
     for bags in archives {
         for bag in bags {
             // `SafeBag.bag_value` stores the complete `[0] EXPLICIT` TLV
@@ -131,21 +135,24 @@ fn collect_bags(archives: Vec<SafeContents>, password: &[u8]) -> Result<PfxArchi
             match bag.bag_id {
                 CERT_BAG => {
                     if let Some(certificate) = parse_certificate_bag(value)? {
-                        if leaf.is_none() {
-                            leaf = Some(certificate);
-                        } else {
-                            chain.push(certificate);
+                        let der = certificate
+                            .to_der()
+                            .map_err(|_| SmimeFailure::CertificateInvalid)?;
+                        if !certificates.iter().any(|existing: &Certificate| {
+                            existing.to_der().is_ok_and(|existing| existing == der)
+                        }) {
+                            certificates.push(certificate);
                         }
                     }
                 }
                 KEY_BAG => {
                     if let Ok(info) = pkcs8::PrivateKeyInfo::from_der(value) {
-                        private_key =
-                            Some(SmimePrivateKey::from_pkcs8(&info).map_err(map_key_error)?);
+                        private_keys
+                            .push(SmimePrivateKey::from_pkcs8(&info).map_err(map_key_error)?);
                     }
                 }
                 SHROUDED_KEY_BAG => {
-                    private_key = Some(decrypt_shrouded_key(value, password)?);
+                    private_keys.push(decrypt_shrouded_key(value, password)?);
                 }
                 // Nested safe contents are rare; ignore them rather than risk
                 // attributing a key to the wrong certificate.
@@ -153,10 +160,54 @@ fn collect_bags(archives: Vec<SafeContents>, password: &[u8]) -> Result<PfxArchi
             }
         }
     }
-    let leaf = leaf.ok_or(SmimeFailure::CertificateMissing)?;
+    if certificates.is_empty() {
+        return Err(SmimeFailure::CertificateMissing);
+    }
+
+    let private_key = private_keys
+        .iter()
+        .find(|key| {
+            key.public_key_der().is_ok_and(|public| {
+                certificates.iter().any(|certificate| {
+                    certificate
+                        .tbs_certificate
+                        .subject_public_key_info
+                        .to_der()
+                        .is_ok_and(|spki| spki == public)
+                })
+            })
+        })
+        .cloned()
+        .or_else(|| private_keys.first().cloned());
+
+    let leaf_index = private_key.as_ref().map_or_else(
+        || {
+            certificates
+                .iter()
+                .position(|certificate| {
+                    !super::certificate::email_addresses(certificate).is_empty()
+                })
+                .unwrap_or(0)
+        },
+        |key| {
+            key.public_key_der().ok().map_or(0, |public| {
+                certificates
+                    .iter()
+                    .position(|certificate| {
+                        certificate
+                            .tbs_certificate
+                            .subject_public_key_info
+                            .to_der()
+                            .is_ok_and(|spki| spki == public)
+                    })
+                    .unwrap_or(0)
+            })
+        },
+    );
+    let leaf = certificates.remove(leaf_index);
     Ok(PfxArchive {
         leaf,
-        chain,
+        chain: certificates,
         private_key,
     })
 }
@@ -254,11 +305,15 @@ fn verify_mac(
     authenticated_safe: &[u8],
 ) -> Result<(), SmimeFailure> {
     // `derive_key` wants a BMPString (UTF-16BE, no BOM, two terminating zero
-    // bytes) rather than the raw UTF-8 password.
-    let mut bmp_password = Vec::with_capacity((password.len() + 1) * 2);
-    for byte in password {
-        bmp_password.push(0);
-        bmp_password.push(*byte);
+    // bytes) rather than the raw UTF-8 password. Encode Unicode code points,
+    // not individual UTF-8 bytes, so non-ASCII passwords work correctly.
+    let utf16 = std::str::from_utf8(password)
+        .map_err(|_| SmimeFailure::WrongPassword)?
+        .encode_utf16()
+        .collect::<Vec<_>>();
+    let mut bmp_password = Vec::with_capacity((utf16.len() + 1) * 2);
+    for unit in utf16 {
+        bmp_password.extend_from_slice(&unit.to_be_bytes());
     }
     bmp_password.extend_from_slice(&[0, 0]);
 

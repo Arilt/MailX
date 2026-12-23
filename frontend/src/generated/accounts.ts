@@ -23,9 +23,15 @@ export type SmimeSendOptions = { mode: SmimeSendMode,
  */
 identityId: string, digest: SmimeDigest, cipher: SmimeCipher, };
 
-export type SmimeKeySource = { name: string, format: SmimeCredentialFormat,
+export type SmimeKeySource = { name: string,
 /**
- * PEM certificate chain, DER certificate, or the complete PFX archive.
+ * Optional legacy format hint. New clients omit this and let the backend
+ * detect PEM, DER, PKCS#12 and PKCS#7 from the file contents.
+ */
+format?: SmimeCredentialFormat,
+/**
+ * PEM certificate chain, DER certificate, PKCS#12 archive, or PKCS#7
+ * SignedData (.p7s/.p7b/.p7c) containing public certificates.
  */
 certificateBase64: string,
 /**

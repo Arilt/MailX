@@ -20,11 +20,13 @@ use sha2::{Digest, Sha256, Sha384, Sha512};
 use signature::Verifier;
 use spki::{AlgorithmIdentifierOwned, DecodePublicKey};
 use x509_cert::Certificate;
+use x509_cert::ext::pkix::SubjectKeyIdentifier;
 
 use super::certificate::{LoadedCertificate, fingerprint, name_string};
 use super::key::{DigestAlgorithm, SmimePrivateKey, SmimeSignature, SmimeSigner, digest_for};
 use super::types::{
-    SmimeCipher, SmimeDigest, SmimeFailure, SmimeSignatureInfo, SmimeSignatureStatus,
+    MAX_SMIME_CERT_CHAIN, SmimeCipher, SmimeDigest, SmimeFailure, SmimeSignatureInfo,
+    SmimeSignatureStatus,
 };
 
 /// The set of certificates a received signature or chain is checked against.
@@ -233,6 +235,53 @@ pub(crate) fn verify_detached(
     }
 }
 
+/// Extracts a leaf certificate and chain from a PKCS#7/CMS `SignedData`
+/// document. Detached S/MIME signatures (`.p7s`) and certificate bundles
+/// (`.p7b`/`.p7c`) use this representation. The signature and private key are
+/// deliberately ignored: importing one of these files only adds public
+/// certificates, which is sufficient for encrypting mail to the signer.
+pub(crate) fn certificates_from_pkcs7(
+    encoded: &[u8],
+) -> Result<(Certificate, Vec<Certificate>), SmimeFailure> {
+    let parsed = ContentInfo::from_der(encoded).map_err(|_| SmimeFailure::CertificateInvalid)?;
+    if parsed.content_type != const_oid::db::rfc5911::ID_SIGNED_DATA {
+        return Err(SmimeFailure::CertificateInvalid);
+    }
+    let content_der = parsed
+        .content
+        .to_der()
+        .map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let signed = SignedData::from_der(&content_der)
+        .map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let certificates = embedded_certificates(&signed);
+    if certificates.len() > MAX_SMIME_CERT_CHAIN + 1 {
+        return Err(SmimeFailure::CertificateInvalid);
+    }
+    let leaf = signer_certificate(&signed, &certificates)
+        .or_else(|| certificates.first().cloned())
+        .ok_or(SmimeFailure::CertificateMissing)?;
+    let mut chain = Vec::new();
+    let mut seen = Vec::new();
+    let leaf_der = leaf
+        .to_der()
+        .map_err(|_| SmimeFailure::CertificateInvalid)?;
+    seen.push(leaf_der);
+    for certificate in certificates {
+        if certificate == leaf {
+            continue;
+        }
+        let der = certificate
+            .to_der()
+            .map_err(|_| SmimeFailure::CertificateInvalid)?;
+        if seen.contains(&der) {
+            continue;
+        }
+        seen.push(der);
+        chain.push(certificate);
+    }
+    Ok((leaf, chain))
+}
+
 /// Returns the certificates embedded in a `SignedData` object.
 fn embedded_certificates(signed: &SignedData) -> Vec<Certificate> {
     let Some(certificates) = signed.certificates.as_ref() else {
@@ -251,17 +300,27 @@ fn embedded_certificates(signed: &SignedData) -> Vec<Certificate> {
 /// Finds the certificate that produced the signature.
 fn signer_certificate(signed: &SignedData, embedded: &[Certificate]) -> Option<Certificate> {
     let signer_info = signed.signer_infos.0.get(0)?;
-    let SignerIdentifier::IssuerAndSerialNumber(identifier) = &signer_info.sid else {
-        return None;
-    };
-    embedded
-        .iter()
-        .find(|certificate| {
-            certificate.tbs_certificate.issuer == identifier.issuer
-                && certificate.tbs_certificate.serial_number == identifier.serial_number
-        })
-        .cloned()
-        .or_else(|| embedded.first().cloned())
+    match &signer_info.sid {
+        SignerIdentifier::IssuerAndSerialNumber(identifier) => embedded
+            .iter()
+            .find(|certificate| {
+                certificate.tbs_certificate.issuer == identifier.issuer
+                    && certificate.tbs_certificate.serial_number == identifier.serial_number
+            })
+            .cloned(),
+        SignerIdentifier::SubjectKeyIdentifier(identifier) => embedded
+            .iter()
+            .find(|certificate| {
+                certificate
+                    .tbs_certificate
+                    .get::<SubjectKeyIdentifier>()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(_, extension)| extension.0 == identifier.0)
+            })
+            .cloned(),
+    }
+    .or_else(|| embedded.first().cloned())
 }
 
 /// Verifies the signature bytes of one `SignerInfo` against `content`.

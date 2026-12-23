@@ -17,7 +17,7 @@ const RECIPIENT: &[u8] = include_bytes!("fixtures/recipient.pem");
 fn identity() -> LoadedCertificate {
     load(SmimeKeySource {
         name: "test".into(),
-        format: SmimeCredentialFormat::Pem,
+        format: Some(SmimeCredentialFormat::Pem),
         certificate_base64: STANDARD.encode(PEM),
         private_key_base64: None,
         password: None,
@@ -53,7 +53,7 @@ fn pem_pfx_and_private_key_matching_work() {
     assert_eq!(pem.email_addresses(), vec!["lin@example.com"]);
     let pfx = load(SmimeKeySource {
         name: "pfx".into(),
-        format: SmimeCredentialFormat::Pfx,
+        format: Some(SmimeCredentialFormat::Pfx),
         certificate_base64: STANDARD.encode(PFX),
         private_key_base64: None,
         password: Some(crate::secrets::SecretValue::new("mailx-test-only".into())),
@@ -61,24 +61,83 @@ fn pem_pfx_and_private_key_matching_work() {
     })
     .unwrap();
     pfx.check_private_key().unwrap();
-    assert!(
+    assert!(matches!(
         load(SmimeKeySource {
             name: "pfx".into(),
-            format: SmimeCredentialFormat::Pfx,
+            format: Some(SmimeCredentialFormat::Pfx),
             certificate_base64: STANDARD.encode(PFX),
             private_key_base64: None,
             password: Some(crate::secrets::SecretValue::new("wrong".into())),
             trust_ca: false,
-        })
-        .is_err()
+        }),
+        Err(super::types::SmimeFailure::WrongPassword)
+    ));
+}
+
+#[test]
+fn auto_detects_pfx_der_and_pkcs7_public_certificates() {
+    let pfx = load(SmimeKeySource {
+        name: "pfx-auto".into(),
+        format: None,
+        certificate_base64: STANDARD.encode(PFX),
+        private_key_base64: None,
+        password: Some(crate::secrets::SecretValue::new("mailx-test-only".into())),
+        trust_ca: false,
+    })
+    .unwrap();
+    pfx.check_private_key().unwrap();
+
+    let der = identity().leaf.to_der().unwrap();
+    let public = load(SmimeKeySource {
+        name: "der-auto".into(),
+        format: None,
+        certificate_base64: STANDARD.encode(&der),
+        private_key_base64: None,
+        password: None,
+        trust_ca: false,
+    })
+    .unwrap();
+    assert!(public.private_key.is_none());
+    assert_eq!(public.email_addresses(), vec!["lin@example.com"]);
+
+    let signer = identity();
+    let entity = mime::signed_entity(MIME).unwrap();
+    let signature = cms::sign_detached(&entity, &signer, &[], SmimeDigest::Sha256).unwrap();
+    let imported = load(SmimeKeySource {
+        name: "p7s-auto".into(),
+        format: None,
+        certificate_base64: STANDARD.encode(&signature),
+        private_key_base64: None,
+        password: None,
+        trust_ca: false,
+    })
+    .unwrap();
+    assert!(imported.private_key.is_none());
+    assert_eq!(imported.email_addresses(), vec!["lin@example.com"]);
+    assert_eq!(imported.chain.len(), 1);
+
+    let pem = format!(
+        "-----BEGIN PKCS7-----\n{}\n-----END PKCS7-----\n",
+        STANDARD.encode(&signature)
     );
+    let imported = load(SmimeKeySource {
+        name: "p7s-pem-auto".into(),
+        format: None,
+        certificate_base64: STANDARD.encode(pem),
+        private_key_base64: None,
+        password: None,
+        trust_ca: false,
+    })
+    .unwrap();
+    assert!(imported.private_key.is_none());
+    assert_eq!(imported.email_addresses(), vec!["lin@example.com"]);
 }
 
 #[test]
 fn public_recipient_certificate_needs_no_private_key() {
     let public = load(SmimeKeySource {
         name: "recipient".into(),
-        format: SmimeCredentialFormat::Pem,
+        format: Some(SmimeCredentialFormat::Pem),
         certificate_base64: STANDARD.encode(RECIPIENT),
         private_key_base64: None,
         password: None,

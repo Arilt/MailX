@@ -63,8 +63,13 @@ pub struct SmimeSendOptions {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SmimeKeySource {
     pub name: String,
-    pub format: SmimeCredentialFormat,
-    /// PEM certificate chain, DER certificate, or the complete PFX archive.
+    /// Optional legacy format hint. New clients omit this and let the backend
+    /// detect PEM, DER, PKCS#12 and PKCS#7 from the file contents.
+    #[serde(default)]
+    #[ts(optional)]
+    pub format: Option<SmimeCredentialFormat>,
+    /// PEM certificate chain, DER certificate, PKCS#12 archive, or PKCS#7
+    /// SignedData (.p7s/.p7b/.p7c) containing public certificates.
     pub certificate_base64: String,
     /// Optional PEM/DER private key. Leave absent for public certificates/PFX.
     #[serde(default)]

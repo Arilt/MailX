@@ -16,7 +16,7 @@ const CA: &[u8] = include_bytes!("../smime/fixtures/ca.pem");
 fn source(bytes: &[u8], name: &str, trust_ca: bool) -> SmimeKeySource {
     SmimeKeySource {
         name: name.into(),
-        format: SmimeCredentialFormat::Pem,
+        format: Some(SmimeCredentialFormat::Pem),
         certificate_base64: STANDARD.encode(bytes),
         private_key_base64: None,
         password: None,
