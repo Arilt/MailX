@@ -251,8 +251,8 @@ pub(crate) fn certificates_from_pkcs7(
         .content
         .to_der()
         .map_err(|_| SmimeFailure::CertificateInvalid)?;
-    let signed = SignedData::from_der(&content_der)
-        .map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let signed =
+        SignedData::from_der(&content_der).map_err(|_| SmimeFailure::CertificateInvalid)?;
     let certificates = embedded_certificates(&signed);
     if certificates.len() > MAX_SMIME_CERT_CHAIN + 1 {
         return Err(SmimeFailure::CertificateInvalid);
