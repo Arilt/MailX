@@ -4,7 +4,7 @@
 //! while password-based encryption is delegated to `pkcs5` (PBES2) and
 //! `des`/`cbc` (RFC 7292 PBES1 3DES), all pure Rust. Legacy RC2/RC4 archives
 //! are rejected rather than silently mis-parsed.
-use cbc02::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
+use cbc02::cipher::{KeyIvInit, block_padding::Pkcs7};
 use cms::content_info::ContentInfo;
 use cms::enveloped_data::EncryptedContentInfo;
 use const_oid::ObjectIdentifier;
