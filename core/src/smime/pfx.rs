@@ -49,6 +49,12 @@ const SHA1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.14.3.2.26");
 const PBE_SHA1_3DES: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.12.1.3");
 const PBE_SHA1_2DES: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.12.1.4");
 
+/// Temporary diagnostic helper.
+fn diag<E: std::fmt::Debug>(step: &str, error: E) -> SmimeFailure {
+    eprintln!("DIAG pfx {step}: {error:?}");
+    SmimeFailure::CertificateInvalid
+}
+
 /// The contents of a parsed PFX archive.
 pub(crate) struct PfxArchive {
     pub leaf: Certificate,
@@ -58,7 +64,10 @@ pub(crate) struct PfxArchive {
 
 /// Parses a PKCS#12 archive protected with `password`.
 pub(crate) fn parse(der: &[u8], password: &[u8]) -> Result<PfxArchive, SmimeFailure> {
-    let pfx = Pfx::from_der(der).map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let pfx = Pfx::from_der(der).map_err(|e| {
+        eprintln!("DIAG pfx::from_der err: {e}");
+        SmimeFailure::CertificateInvalid
+    })?;
 
     // `ContentInfo.content` is the inner value of the `[0] EXPLICIT` field.
     // `to_der()` restores tag and length: for `id-data` it is an OCTET STRING
@@ -68,15 +77,15 @@ pub(crate) fn parse(der: &[u8], password: &[u8]) -> Result<PfxArchive, SmimeFail
         .auth_safe
         .content
         .to_der()
-        .map_err(|_| SmimeFailure::CertificateInvalid)?;
+        .map_err(|e| diag("auth_safe to_der", e))?;
     let (authenticated_safe_der, mac_message) = if pfx.auth_safe.content_type == ID_DATA {
         let octets =
-            OctetString::from_der(&auth_safe_der).map_err(|_| SmimeFailure::CertificateInvalid)?;
+            OctetString::from_der(&auth_safe_der).map_err(|e| diag("auth_safe octets", e))?;
         let payload = octets.as_bytes().to_vec();
         (payload.clone(), payload)
     } else if pfx.auth_safe.content_type == ID_ENCRYPTED_DATA {
         let encrypted = EncryptedDataContent::from_der(&auth_safe_der)
-            .map_err(|_| SmimeFailure::CertificateInvalid)?;
+            .map_err(|e| diag("auth_safe encrypted", e))?;
         let plaintext = decrypt_pbes2(&encrypted.info, password)?;
         (plaintext.clone(), plaintext)
     } else {
@@ -100,7 +109,7 @@ pub(crate) fn parse(der: &[u8], password: &[u8]) -> Result<PfxArchive, SmimeFail
     // SafeContents, either in the clear (`id-data`, an OCTET STRING) or
     // encrypted with PBES2 (`id-encryptedData`).
     let containers = Vec::<ContentInfo>::from_der(&authenticated_safe_der)
-        .map_err(|_| SmimeFailure::CertificateInvalid)?;
+        .map_err(|e| diag("auth_safe containers", e))?;
     let mut archives: Vec<SafeContents> = Vec::new();
     for container in containers {
         let content_der = container
@@ -118,8 +127,8 @@ pub(crate) fn parse(der: &[u8], password: &[u8]) -> Result<PfxArchive, SmimeFail
         } else {
             return Err(SmimeFailure::UnsupportedAlgorithm);
         };
-        let bags =
-            SafeContents::from_der(&bags_der).map_err(|_| SmimeFailure::CertificateInvalid)?;
+        let bags = SafeContents::from_der(&bags_der).map_err(|e| diag("safe_contents", e))?;
+        eprintln!("DIAG container bags {}", bags.len());
         archives.push(bags);
     }
     collect_bags(archives, password)
@@ -280,8 +289,9 @@ fn decrypt_algorithm(
     ciphertext: &[u8],
     password: &[u8],
 ) -> Result<Vec<u8>, SmimeFailure> {
-    let algorithm = AlgorithmIdentifierRef::from_der(algorithm_der)
-        .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?;
+    let algorithm =
+        AlgorithmIdentifierRef::from_der(algorithm_der).map_err(|e| diag("algorithm", e))?;
+    eprintln!("DIAG algorithm oid={}", algorithm.oid);
     if matches!(algorithm.oid, PBE_SHA1_3DES | PBE_SHA1_2DES) {
         return decrypt_legacy_pbe(
             algorithm.oid,
@@ -314,8 +324,8 @@ fn decrypt_legacy_pbe(
     let params_der = params
         .to_der()
         .map_err(|_| SmimeFailure::CertificateInvalid)?;
-    let pbe =
-        Pkcs12PbeParams::from_der(&params_der).map_err(|_| SmimeFailure::UnsupportedAlgorithm)?;
+    let pbe = Pkcs12PbeParams::from_der(&params_der).map_err(|e| diag("pbe params", e))?;
+    eprintln!("DIAG pbe salt={} iter={}", pbe.salt.len(), pbe.iterations);
     if pbe.iterations <= 0 {
         return Err(SmimeFailure::UnsupportedAlgorithm);
     }
@@ -359,20 +369,19 @@ fn decrypt_pbes2(info: &EncryptedContentInfo, password: &[u8]) -> Result<Vec<u8>
 /// Decrypts a `pkcs8ShroudedKeyBag` – an encrypted PKCS#8 PrivateKeyInfo.
 fn decrypt_shrouded_key(value: &[u8], password: &[u8]) -> Result<SmimePrivateKey, SmimeFailure> {
     let encrypted =
-        EncryptedPrivateKeyInfo::from_der(value).map_err(|_| SmimeFailure::CertificateInvalid)?;
+        EncryptedPrivateKeyInfo::from_der(value).map_err(|e| diag("encrypted_pki", e))?;
     let algorithm_der = encrypted
         .encryption_algorithm
         .to_der()
         .map_err(|_| SmimeFailure::CertificateInvalid)?;
     let document = decrypt_algorithm(&algorithm_der, encrypted.encrypted_data, password)?;
-    let info =
-        pkcs8::PrivateKeyInfo::from_der(&document).map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let info = pkcs8::PrivateKeyInfo::from_der(&document).map_err(|e| diag("decrypted_pki", e))?;
     SmimePrivateKey::from_pkcs8(&info).map_err(map_key_error)
 }
 
 /// Parses a `certBag` (RFC 7292 § 4.2.3) and returns its X.509 certificate.
 fn parse_certificate_bag(value: &[u8]) -> Result<Option<Certificate>, SmimeFailure> {
-    let bag = CertBag::from_der(value).map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let bag = CertBag::from_der(value).map_err(|e| diag("cert_bag", e))?;
     if bag.cert_id != X509_CERTIFICATE {
         return Ok(None);
     }
