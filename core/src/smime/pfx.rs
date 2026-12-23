@@ -4,7 +4,7 @@
 //! while password-based encryption is delegated to `pkcs5` (PBES2) and
 //! `des`/`cbc` (RFC 7292 PBES1 3DES), all pure Rust. Legacy RC2/RC4 archives
 //! are rejected rather than silently mis-parsed.
-use cbc02::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
+use cbc02::cipher::{KeyIvInit, block_padding::Pkcs7};
 use cms::content_info::ContentInfo;
 use cms::enveloped_data::EncryptedContentInfo;
 use const_oid::ObjectIdentifier;
@@ -324,16 +324,18 @@ fn decrypt_legacy_pbe(
         Pkcs12KeyType::EncryptionKey,
         pbe.iterations,
         key_len,
-    );
-    let iv = derive_key_utf8::<Sha1>(password, &pbe.salt, Pkcs12KeyType::Iv, pbe.iterations, 8);
+    )
+    .map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let iv = derive_key_utf8::<Sha1>(password, &pbe.salt, Pkcs12KeyType::Iv, pbe.iterations, 8)
+        .map_err(|_| SmimeFailure::CertificateInvalid)?;
     let plaintext = if two_key {
         cbc02::Decryptor::<des::TdesEde2>::new_from_slices(&key, &iv)
             .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?
-            .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
+            .decrypt_padded_vec::<Pkcs7>(ciphertext)
     } else {
         cbc02::Decryptor::<des::TdesEde3>::new_from_slices(&key, &iv)
             .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?
-            .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
+            .decrypt_padded_vec::<Pkcs7>(ciphertext)
     };
     plaintext.map_err(|_| SmimeFailure::WrongPassword)
 }
@@ -360,11 +362,7 @@ fn decrypt_shrouded_key(value: &[u8], password: &[u8]) -> Result<SmimePrivateKey
         .encryption_algorithm
         .to_der()
         .map_err(|_| SmimeFailure::CertificateInvalid)?;
-    let document = decrypt_algorithm(
-        &algorithm_der,
-        encrypted.encrypted_data.as_bytes(),
-        password,
-    )?;
+    let document = decrypt_algorithm(&algorithm_der, encrypted.encrypted_data, password)?;
     let info = pkcs8::PrivateKeyInfo::from_der(&document)
         .map_err(|_| SmimeFailure::CertificateInvalid)?;
     SmimePrivateKey::from_pkcs8(&info).map_err(map_key_error)
