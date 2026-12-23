@@ -38,10 +38,11 @@ p256 = { version = "0.13", features = ["ecdsa"] }
 p384 = { version = "0.13", features = ["ecdsa"] }
 aes = "0.8"
 cbc = "0.1"
-# Legacy PKCS#12 archives (Windows/Outlook/certutil) still use PBES1 with
-# 3DES-CBC; `des` 0.9 / `cbc` 0.2 pair with `cipher` 0.5.
+# Legacy PKCS#12 archives (Windows/Outlook/certutil/OpenSSL -legacy) still use
+# PBES1 with 3DES/RC2-CBC; `des`/`rc2` 0.9 and `cbc` 0.2 pair with `cipher` 0.5.
 cbc02 = { package = "cbc", version = "0.2", features = ["alloc"] }
 des = "0.9"
+rc2 = "0.9"
 der = { version = "0.7", features = ["alloc", "pem"] }
 spki = { version = "0.7", features = ["alloc"] }
 const-oid = "0.9"

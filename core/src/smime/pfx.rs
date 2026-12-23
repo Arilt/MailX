@@ -2,18 +2,17 @@
 //!
 //! The `pkcs12` crate supplies the ASN.1 structures and the RFC 7292 KDF,
 //! while password-based encryption is delegated to `pkcs5` (PBES2) and
-//! `des`/`cbc` (RFC 7292 PBES1 3DES), all pure Rust. Legacy RC2/RC4 archives
-//! are rejected rather than silently mis-parsed.
+//! `des`/`rc2`/`cbc` (RFC 7292 PBES1 3DES/RC2), all pure Rust. Legacy RC4
+//! archives are rejected rather than silently mis-parsed.
 use cbc02::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 use cms::content_info::ContentInfo;
 use cms::enveloped_data::EncryptedContentInfo;
 use const_oid::ObjectIdentifier;
 use der::{
     Decode, DecodeValue, Encode, FixedTag, Header, Reader, Tag, TagNumber, Tagged,
-    asn1::{AnyRef, OctetString},
+    asn1::{AnyRef, OctetString, OctetStringRef},
 };
 use hmac::{Hmac, Mac};
-use pkcs8::EncryptedPrivateKeyInfo;
 use pkcs12::cert_type::CertBag;
 use pkcs12::digest_info::DigestInfo;
 use pkcs12::kdf::{Pkcs12KeyType, derive_key, derive_key_utf8};
@@ -48,6 +47,10 @@ const SHA1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.14.3.2.26");
 /// `.p12` exports.
 const PBE_SHA1_3DES: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.12.1.3");
 const PBE_SHA1_2DES: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.12.1.4");
+/// RFC 7292 Appendix B.2: `pbeWithSHAAnd128BitRC2-CBC` and
+/// `pbeWithSHAAnd40BitRC2-CBC`, still produced by OpenSSL's legacy provider.
+const PBE_SHA1_RC2_128: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.12.1.5");
+const PBE_SHA1_RC2_40: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.12.1.6");
 
 /// The contents of a parsed PFX archive.
 pub(crate) struct PfxArchive {
@@ -274,15 +277,44 @@ impl FixedTag for Pkcs12PbeParams {
     const TAG: Tag = Tag::Sequence;
 }
 
-/// Decrypts either PBES2 (`pkcs5`) or RFC 7292 PBES1 3DES-CBC encrypted bags.
+/// Minimal decoder for `EncryptedPrivateKeyInfo` (RFC 5208 § 6) that keeps the
+/// algorithm identifier opaque. `pkcs8::EncryptedPrivateKeyInfo` types its
+/// algorithm as `pkcs5::EncryptionScheme`, which rejects PKCS#12-specific
+/// PBES1 OIDs (`pbeWithSHAAnd3-KeyTripleDES-CBC`) used by `pkcs8ShroudedKeyBag`.
+struct ShroudedKeyInfo<'a> {
+    encryption_algorithm: AlgorithmIdentifierRef<'a>,
+    encrypted_data: &'a [u8],
+}
+
+impl<'a> DecodeValue<'a> for ShroudedKeyInfo<'a> {
+    fn decode_value<R: Reader<'a>>(reader: &mut R, header: Header) -> der::Result<Self> {
+        reader.read_nested(header.length, |reader| {
+            let encryption_algorithm = reader.decode()?;
+            let encrypted_data = OctetStringRef::decode(reader)?.as_bytes();
+            Ok(Self {
+                encryption_algorithm,
+                encrypted_data,
+            })
+        })
+    }
+}
+
+impl FixedTag for ShroudedKeyInfo<'_> {
+    const TAG: Tag = Tag::Sequence;
+}
+
+/// Decrypts either PBES2 (`pkcs5`) or RFC 7292 PBES1 3DES/RC2-CBC encrypted bags.
 fn decrypt_algorithm(
     algorithm_der: &[u8],
     ciphertext: &[u8],
     password: &[u8],
 ) -> Result<Vec<u8>, SmimeFailure> {
     let algorithm = AlgorithmIdentifierRef::from_der(algorithm_der)
-        .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?;
-    if matches!(algorithm.oid, PBE_SHA1_3DES | PBE_SHA1_2DES) {
+        .map_err(|_| SmimeFailure::CertificateInvalid)?;
+    if matches!(
+        algorithm.oid,
+        PBE_SHA1_3DES | PBE_SHA1_2DES | PBE_SHA1_RC2_128 | PBE_SHA1_RC2_40
+    ) {
         return decrypt_legacy_pbe(
             algorithm.oid,
             algorithm.parameters.as_ref(),
@@ -297,7 +329,14 @@ fn decrypt_algorithm(
         .map_err(|_| SmimeFailure::WrongPassword)
 }
 
-/// Decrypts an RFC 7292 Appendix B.2 3DES-CBC encrypted bag using the PKCS#12
+/// Supported RFC 7292 Appendix B.2 PBES1 ciphers.
+enum LegacyPbeCipher {
+    DesEde3,
+    DesEde2,
+    Rc2,
+}
+
+/// Decrypts an RFC 7292 Appendix B.2 3DES/RC2-CBC encrypted bag using the PKCS#12
 /// BMPString KDF for both the key and the 8-byte IV.
 fn decrypt_legacy_pbe(
     oid: ObjectIdentifier,
@@ -305,9 +344,11 @@ fn decrypt_legacy_pbe(
     ciphertext: &[u8],
     password: &[u8],
 ) -> Result<Vec<u8>, SmimeFailure> {
-    let (key_len, two_key) = match oid {
-        PBE_SHA1_3DES => (24, false),
-        PBE_SHA1_2DES => (16, true),
+    let (key_len, cipher) = match oid {
+        PBE_SHA1_3DES => (24, LegacyPbeCipher::DesEde3),
+        PBE_SHA1_2DES => (16, LegacyPbeCipher::DesEde2),
+        PBE_SHA1_RC2_128 => (16, LegacyPbeCipher::Rc2),
+        PBE_SHA1_RC2_40 => (5, LegacyPbeCipher::Rc2),
         _ => return Err(SmimeFailure::UnsupportedAlgorithm),
     };
     let params = params.ok_or(SmimeFailure::CertificateInvalid)?;
@@ -315,7 +356,7 @@ fn decrypt_legacy_pbe(
         .to_der()
         .map_err(|_| SmimeFailure::CertificateInvalid)?;
     let pbe =
-        Pkcs12PbeParams::from_der(&params_der).map_err(|_| SmimeFailure::UnsupportedAlgorithm)?;
+        Pkcs12PbeParams::from_der(&params_der).map_err(|_| SmimeFailure::CertificateInvalid)?;
     if pbe.iterations <= 0 {
         return Err(SmimeFailure::UnsupportedAlgorithm);
     }
@@ -330,14 +371,16 @@ fn decrypt_legacy_pbe(
     .map_err(|_| SmimeFailure::CertificateInvalid)?;
     let iv = derive_key_utf8::<Sha1>(password, &pbe.salt, Pkcs12KeyType::Iv, pbe.iterations, 8)
         .map_err(|_| SmimeFailure::CertificateInvalid)?;
-    let plaintext = if two_key {
-        cbc02::Decryptor::<des::TdesEde2>::new_from_slices(&key, &iv)
+    let plaintext = match cipher {
+        LegacyPbeCipher::DesEde3 => cbc02::Decryptor::<des::TdesEde3>::new_from_slices(&key, &iv)
             .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?
-            .decrypt_padded_vec::<Pkcs7>(ciphertext)
-    } else {
-        cbc02::Decryptor::<des::TdesEde3>::new_from_slices(&key, &iv)
+            .decrypt_padded_vec::<Pkcs7>(ciphertext),
+        LegacyPbeCipher::DesEde2 => cbc02::Decryptor::<des::TdesEde2>::new_from_slices(&key, &iv)
             .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?
-            .decrypt_padded_vec::<Pkcs7>(ciphertext)
+            .decrypt_padded_vec::<Pkcs7>(ciphertext),
+        LegacyPbeCipher::Rc2 => cbc02::Decryptor::<rc2::Rc2>::new_from_slices(&key, &iv)
+            .map_err(|_| SmimeFailure::UnsupportedAlgorithm)?
+            .decrypt_padded_vec::<Pkcs7>(ciphertext),
     };
     plaintext.map_err(|_| SmimeFailure::WrongPassword)
 }
@@ -359,7 +402,7 @@ fn decrypt_pbes2(info: &EncryptedContentInfo, password: &[u8]) -> Result<Vec<u8>
 /// Decrypts a `pkcs8ShroudedKeyBag` – an encrypted PKCS#8 PrivateKeyInfo.
 fn decrypt_shrouded_key(value: &[u8], password: &[u8]) -> Result<SmimePrivateKey, SmimeFailure> {
     let encrypted =
-        EncryptedPrivateKeyInfo::from_der(value).map_err(|_| SmimeFailure::CertificateInvalid)?;
+        ShroudedKeyInfo::from_der(value).map_err(|_| SmimeFailure::CertificateInvalid)?;
     let algorithm_der = encrypted
         .encryption_algorithm
         .to_der()
