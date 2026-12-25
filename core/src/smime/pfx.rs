@@ -52,6 +52,133 @@ const PBE_SHA1_2DES: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.11
 const PBE_SHA1_RC2_128: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.12.1.5");
 const PBE_SHA1_RC2_40: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.12.1.6");
 
+/// Rewrites BER indefinite-length constructed TLVs into definite-length DER.
+///
+/// Windows CryptoAPI, Outlook and older OpenSSL PKCS#12 writers emit indefinite
+/// lengths (`0x80` + EOC), which `der`'s strict DER decoder rejects with
+/// `CertificateInvalid`. Primitive contents are copied verbatim, so the
+/// `authSafe` payload covered by the archive MAC stays byte-identical.
+pub(crate) fn normalize_ber(input: &[u8]) -> Result<Vec<u8>, SmimeFailure> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut pos = 0;
+    while pos < input.len() {
+        let tlv = ber_tlv(input, &mut pos, false, 0)?.ok_or(SmimeFailure::CertificateInvalid)?;
+        out.extend_from_slice(&encode_ber_tlv(&tlv)?);
+    }
+    Ok(out)
+}
+
+struct BerTlv<'a> {
+    tag: &'a [u8],
+    content: Vec<u8>,
+}
+
+fn ber_tlv<'a>(
+    input: &'a [u8],
+    pos: &mut usize,
+    allow_eoc: bool,
+    depth: usize,
+) -> Result<Option<BerTlv<'a>>, SmimeFailure> {
+    if depth > 32 || *pos >= input.len() {
+        return Err(SmimeFailure::CertificateInvalid);
+    }
+    if input[*pos] == 0x00 && input.get(*pos + 1) == Some(&0x00) {
+        if !allow_eoc {
+            return Err(SmimeFailure::CertificateInvalid);
+        }
+        *pos += 2;
+        return Ok(None);
+    }
+    let tag_start = *pos;
+    let first = input[*pos];
+    *pos += 1;
+    if first & 0x1f == 0x1f {
+        loop {
+            let next = *input.get(*pos).ok_or(SmimeFailure::CertificateInvalid)?;
+            *pos += 1;
+            if next & 0x80 == 0 {
+                break;
+            }
+        }
+    }
+    let tag = &input[tag_start..*pos];
+    let constructed = first & 0x20 != 0;
+    let len_byte = *input.get(*pos).ok_or(SmimeFailure::CertificateInvalid)?;
+    *pos += 1;
+
+    let content = if len_byte == 0x80 {
+        if !constructed {
+            return Err(SmimeFailure::CertificateInvalid);
+        }
+        let mut children = Vec::new();
+        loop {
+            match ber_tlv(input, pos, true, depth + 1)? {
+                Some(child) => children.extend_from_slice(&encode_ber_tlv(&child)?),
+                None => break,
+            }
+        }
+        children
+    } else {
+        let len = if len_byte < 0x80 {
+            len_byte as usize
+        } else {
+            let count = (len_byte & 0x7f) as usize;
+            if count == 0 || count > 4 {
+                return Err(SmimeFailure::CertificateInvalid);
+            }
+            let bytes = input
+                .get(*pos..*pos + count)
+                .ok_or(SmimeFailure::CertificateInvalid)?;
+            *pos += count;
+            bytes.iter().try_fold(0usize, |acc, &byte| {
+                acc.checked_mul(256)
+                    .and_then(|value| value.checked_add(byte as usize))
+                    .ok_or(SmimeFailure::CertificateInvalid)
+            })?
+        };
+        let end = pos
+            .checked_add(len)
+            .ok_or(SmimeFailure::CertificateInvalid)?;
+        let raw = input
+            .get(*pos..end)
+            .ok_or(SmimeFailure::CertificateInvalid)?;
+        *pos = end;
+        if constructed {
+            let mut child_pos = 0;
+            let mut children = Vec::with_capacity(raw.len());
+            while child_pos < raw.len() {
+                let child = ber_tlv(raw, &mut child_pos, false, depth + 1)?
+                    .ok_or(SmimeFailure::CertificateInvalid)?;
+                children.extend_from_slice(&encode_ber_tlv(&child)?);
+            }
+            children
+        } else {
+            raw.to_vec()
+        }
+    };
+    Ok(Some(BerTlv { tag, content }))
+}
+
+fn encode_ber_tlv(tlv: &BerTlv<'_>) -> Result<Vec<u8>, SmimeFailure> {
+    let len = tlv.content.len();
+    let mut out = Vec::with_capacity(tlv.tag.len() + 5 + len);
+    out.extend_from_slice(tlv.tag);
+    if len < 0x80 {
+        out.push(len as u8);
+    } else {
+        let bytes = len.to_be_bytes();
+        let start = bytes
+            .iter()
+            .position(|&byte| byte != 0)
+            .unwrap_or(bytes.len() - 1);
+        let significant = &bytes[start..];
+        out.push(0x80 | significant.len() as u8);
+        out.extend_from_slice(significant);
+    }
+    out.extend_from_slice(&tlv.content);
+    Ok(out)
+}
+
 /// The contents of a parsed PFX archive.
 pub(crate) struct PfxArchive {
     pub leaf: Certificate,
@@ -61,7 +188,8 @@ pub(crate) struct PfxArchive {
 
 /// Parses a PKCS#12 archive protected with `password`.
 pub(crate) fn parse(der: &[u8], password: &[u8]) -> Result<PfxArchive, SmimeFailure> {
-    let pfx = Pfx::from_der(der).map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let der = normalize_ber(der)?;
+    let pfx = Pfx::from_der(&der).map_err(|_| SmimeFailure::CertificateInvalid)?;
 
     // `ContentInfo.content` is the inner value of the `[0] EXPLICIT` field.
     // `to_der()` restores tag and length: for `id-data` it is an OCTET STRING
@@ -101,7 +229,9 @@ pub(crate) fn parse(der: &[u8], password: &[u8]) -> Result<PfxArchive, SmimeFail
 
     // AuthenticatedSafe ::= SEQUENCE OF ContentInfo. Each entry carries one
     // SafeContents, either in the clear (`id-data`, an OCTET STRING) or
-    // encrypted with PBES2 (`id-encryptedData`).
+    // encrypted with PBES1/PBES2 (`id-encryptedData`). The payload itself may
+    // still use BER indefinite lengths inside the OCTET STRING.
+    let authenticated_safe_der = normalize_ber(&authenticated_safe_der)?;
     let containers = Vec::<ContentInfo>::from_der(&authenticated_safe_der)
         .map_err(|_| SmimeFailure::CertificateInvalid)?;
     let mut archives: Vec<SafeContents> = Vec::new();
@@ -121,6 +251,7 @@ pub(crate) fn parse(der: &[u8], password: &[u8]) -> Result<PfxArchive, SmimeFail
         } else {
             return Err(SmimeFailure::UnsupportedAlgorithm);
         };
+        let bags_der = normalize_ber(&bags_der)?;
         let bags =
             SafeContents::from_der(&bags_der).map_err(|_| SmimeFailure::CertificateInvalid)?;
         archives.push(bags);
@@ -141,10 +272,10 @@ fn collect_bags(archives: Vec<SafeContents>, password: &[u8]) -> Result<PfxArchi
         for bag in bags {
             // `SafeBag.bag_value` stores the complete `[0] EXPLICIT` TLV
             // produced by the `pkcs12` decoder; unwrap it to the inner bag TLV.
-            let value = bag_value_tlv(&bag.bag_value)?;
+            let value = normalize_ber(bag_value_tlv(&bag.bag_value)?)?;
             match bag.bag_id {
                 CERT_BAG => {
-                    if let Some(certificate) = parse_certificate_bag(value)? {
+                    if let Some(certificate) = parse_certificate_bag(&value)? {
                         let der = certificate
                             .to_der()
                             .map_err(|_| SmimeFailure::CertificateInvalid)?;
@@ -156,13 +287,13 @@ fn collect_bags(archives: Vec<SafeContents>, password: &[u8]) -> Result<PfxArchi
                     }
                 }
                 KEY_BAG => {
-                    if let Ok(info) = pkcs8::PrivateKeyInfo::from_der(value) {
+                    if let Ok(info) = pkcs8::PrivateKeyInfo::from_der(&value) {
                         private_keys
                             .push(SmimePrivateKey::from_pkcs8(&info).map_err(map_key_error)?);
                     }
                 }
                 SHROUDED_KEY_BAG => {
-                    private_keys.push(decrypt_shrouded_key(value, password)?);
+                    private_keys.push(decrypt_shrouded_key(&value, password)?);
                 }
                 // Nested safe contents are rare; ignore them rather than risk
                 // attributing a key to the wrong certificate.
