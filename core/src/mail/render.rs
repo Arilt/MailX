@@ -157,8 +157,14 @@ pub(crate) fn render_stored(
         if entity.is_body || matches!(entity.part.body, PartType::Multipart(_)) {
             continue;
         }
-        let content_id = entity.part.content_id().map(normalize_cid);
         let mime_type = mime_type(entity.part);
+        // `smime.p7s`/`smime.p7m` are protocol transport parts, not user
+        // attachments: leave them out of rendered parts so attachment counts,
+        // lists and archives cannot leak them.
+        if crate::smime::is_protocol_mime(&mime_type) {
+            continue;
+        }
+        let content_id = entity.part.content_id().map(normalize_cid);
         let filename = part_filename(entity.part, &mime_type);
         references.push(html::PartReference {
             part_index: entity.index,
@@ -318,7 +324,10 @@ pub fn attachment_content(raw: &[u8], part_index: usize) -> Result<AttachmentCon
         .find(|entity| entity.index == part_index)
         // An inline image is exportable too: a caller that saw its id in the
         // message's parts can save it like any other file.
-        .filter(|entity| listed_attachment(entity) || (!entity.is_body && is_inline(entity.part)))
+        .filter(|entity| {
+            !crate::smime::is_protocol_mime(&mime_type(entity.part))
+                && (listed_attachment(entity) || (!entity.is_body && is_inline(entity.part)))
+        })
         .ok_or(RenderError::MissingPart)?;
     Ok(AttachmentContent {
         bytes: part_bytes(entity.part).to_vec(),
@@ -339,7 +348,11 @@ pub fn inline_contents(raw: &[u8]) -> Result<Vec<DecodedInline>, RenderError> {
     let message = parse(raw)?;
     Ok(entities(&message)?
         .into_iter()
-        .filter(|entity| !entity.is_body && is_inline(entity.part))
+        .filter(|entity| {
+            !entity.is_body
+                && is_inline(entity.part)
+                && !crate::smime::is_protocol_mime(&mime_type(entity.part))
+        })
         .filter_map(|entity| {
             let content_id = entity.part.content_id().map(normalize_cid)?;
             (!content_id.is_empty()).then(|| DecodedInline {
@@ -356,6 +369,7 @@ fn listed_attachment(entity: &Entity<'_>) -> bool {
     !entity.is_body
         && !is_inline(entity.part)
         && !matches!(entity.part.body, PartType::Multipart(_))
+        && !crate::smime::is_protocol_mime(&mime_type(entity.part))
 }
 
 /// One attachment decoded from a message: the same parts

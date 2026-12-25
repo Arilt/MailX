@@ -59,26 +59,44 @@ const PBE_SHA1_RC2_40: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.
 /// `CertificateInvalid`. Primitive contents are copied verbatim, so the
 /// `authSafe` payload covered by the archive MAC stays byte-identical.
 pub(crate) fn normalize_ber(input: &[u8]) -> Result<Vec<u8>, SmimeFailure> {
+    normalize_ber_with(input, false)
+}
+
+/// Rewrites a CMS `EnvelopedData` BER document into DER.
+///
+/// In addition to indefinite lengths, Outlook chunks `encryptedContent` into
+/// multiple primitive OCTET STRINGs inside a constructed `[0]` implicit
+/// OCTET STRING (`A0 80 04 ... 04 ... 00 00`). DER only allows the primitive
+/// form, so those chunks are concatenated into one `[0]` primitive value.
+/// Only `EnvelopedData` inputs may use this mode: `SignedData` also has a
+/// `[0] EXPLICIT OCTET STRING` field (eContent) that must stay constructed.
+pub(crate) fn normalize_cms_ber(input: &[u8]) -> Result<Vec<u8>, SmimeFailure> {
+    normalize_ber_with(input, true)
+}
+
+fn normalize_ber_with(input: &[u8], merge_cms_octets: bool) -> Result<Vec<u8>, SmimeFailure> {
     let mut out = Vec::with_capacity(input.len());
     let mut pos = 0;
     while pos < input.len() {
-        let tlv = ber_tlv(input, &mut pos, false, 0)?.ok_or(SmimeFailure::CertificateInvalid)?;
+        let tlv = ber_tlv(input, &mut pos, false, 0, merge_cms_octets)?
+            .ok_or(SmimeFailure::CertificateInvalid)?;
         out.extend_from_slice(&encode_ber_tlv(&tlv)?);
     }
     Ok(out)
 }
 
-struct BerTlv<'a> {
-    tag: &'a [u8],
+struct BerTlv {
+    tag: Vec<u8>,
     content: Vec<u8>,
 }
 
-fn ber_tlv<'a>(
-    input: &'a [u8],
+fn ber_tlv(
+    input: &[u8],
     pos: &mut usize,
     allow_eoc: bool,
     depth: usize,
-) -> Result<Option<BerTlv<'a>>, SmimeFailure> {
+    merge_cms_octets: bool,
+) -> Result<Option<BerTlv>, SmimeFailure> {
     if depth > 32 || *pos >= input.len() {
         return Err(SmimeFailure::CertificateInvalid);
     }
@@ -101,65 +119,104 @@ fn ber_tlv<'a>(
             }
         }
     }
-    let tag = &input[tag_start..*pos];
+    let tag = input[tag_start..*pos].to_vec();
     let constructed = first & 0x20 != 0;
     let len_byte = *input.get(*pos).ok_or(SmimeFailure::CertificateInvalid)?;
     *pos += 1;
 
-    let content = if len_byte == 0x80 {
+    if len_byte == 0x80 {
         if !constructed {
             return Err(SmimeFailure::CertificateInvalid);
         }
         let mut children = Vec::new();
-        while let Some(child) = ber_tlv(input, pos, true, depth + 1)? {
-            children.extend_from_slice(&encode_ber_tlv(&child)?);
+        while let Some(child) = ber_tlv(input, pos, true, depth + 1, merge_cms_octets)? {
+            children.push(child);
         }
-        children
+        return Ok(Some(combine_children(tag, children, merge_cms_octets)?));
+    }
+    let len = if len_byte < 0x80 {
+        len_byte as usize
     } else {
-        let len = if len_byte < 0x80 {
-            len_byte as usize
-        } else {
-            let count = (len_byte & 0x7f) as usize;
-            if count == 0 || count > 4 {
-                return Err(SmimeFailure::CertificateInvalid);
-            }
-            let bytes = input
-                .get(*pos..*pos + count)
-                .ok_or(SmimeFailure::CertificateInvalid)?;
-            *pos += count;
-            bytes.iter().try_fold(0usize, |acc, &byte| {
-                acc.checked_mul(256)
-                    .and_then(|value| value.checked_add(byte as usize))
-                    .ok_or(SmimeFailure::CertificateInvalid)
-            })?
-        };
-        let end = pos
-            .checked_add(len)
-            .ok_or(SmimeFailure::CertificateInvalid)?;
-        let raw = input
-            .get(*pos..end)
-            .ok_or(SmimeFailure::CertificateInvalid)?;
-        *pos = end;
-        if constructed {
-            let mut child_pos = 0;
-            let mut children = Vec::with_capacity(raw.len());
-            while child_pos < raw.len() {
-                let child = ber_tlv(raw, &mut child_pos, false, depth + 1)?
-                    .ok_or(SmimeFailure::CertificateInvalid)?;
-                children.extend_from_slice(&encode_ber_tlv(&child)?);
-            }
-            children
-        } else {
-            raw.to_vec()
+        let count = (len_byte & 0x7f) as usize;
+        if count == 0 || count > 4 {
+            return Err(SmimeFailure::CertificateInvalid);
         }
+        let bytes = input
+            .get(*pos..*pos + count)
+            .ok_or(SmimeFailure::CertificateInvalid)?;
+        *pos += count;
+        bytes.iter().try_fold(0usize, |acc, &byte| {
+            acc.checked_mul(256)
+                .and_then(|value| value.checked_add(byte as usize))
+                .ok_or(SmimeFailure::CertificateInvalid)
+        })?
     };
-    Ok(Some(BerTlv { tag, content }))
+    let end = pos
+        .checked_add(len)
+        .ok_or(SmimeFailure::CertificateInvalid)?;
+    let raw = input
+        .get(*pos..end)
+        .ok_or(SmimeFailure::CertificateInvalid)?;
+    *pos = end;
+    if constructed {
+        let mut child_pos = 0;
+        let mut children = Vec::new();
+        while child_pos < raw.len() {
+            let child = ber_tlv(raw, &mut child_pos, false, depth + 1, merge_cms_octets)?
+                .ok_or(SmimeFailure::CertificateInvalid)?;
+            children.push(child);
+        }
+        combine_children(tag, children, merge_cms_octets).map(Some)
+    } else {
+        Ok(Some(BerTlv {
+            tag,
+            content: raw.to_vec(),
+        }))
+    }
 }
 
-fn encode_ber_tlv(tlv: &BerTlv<'_>) -> Result<Vec<u8>, SmimeFailure> {
+/// Reassembles constructed children, collapsing the two BER string forms that
+/// cannot survive as DER: universal constructed OCTET STRINGs (`0x24`) and,
+/// for `EnvelopedData`, the `[0]` implicit OCTET STRING holding chunked CMS
+/// ciphertext. A `[0] EXPLICIT` wrapper around a SEQUENCE is left alone.
+fn combine_children(
+    tag: Vec<u8>,
+    children: Vec<BerTlv>,
+    merge_cms_octets: bool,
+) -> Result<BerTlv, SmimeFailure> {
+    let octet_chunks =
+        !children.is_empty() && children.iter().all(|child| child.tag.as_slice() == b"\x04");
+    if octet_chunks && tag.as_slice() == b"\x24" {
+        let mut content = Vec::new();
+        for child in children {
+            content.extend_from_slice(&child.content);
+        }
+        return Ok(BerTlv {
+            tag: vec![0x04],
+            content,
+        });
+    }
+    if merge_cms_octets && octet_chunks && tag.as_slice() == b"\xa0" {
+        let mut content = Vec::new();
+        for child in children {
+            content.extend_from_slice(&child.content);
+        }
+        return Ok(BerTlv {
+            tag: vec![0x80],
+            content,
+        });
+    }
+    let mut content = Vec::new();
+    for child in &children {
+        content.extend_from_slice(&encode_ber_tlv(child)?);
+    }
+    Ok(BerTlv { tag, content })
+}
+
+fn encode_ber_tlv(tlv: &BerTlv) -> Result<Vec<u8>, SmimeFailure> {
     let len = tlv.content.len();
     let mut out = Vec::with_capacity(tlv.tag.len() + 5 + len);
-    out.extend_from_slice(tlv.tag);
+    out.extend_from_slice(&tlv.tag);
     if len < 0x80 {
         out.push(len as u8);
     } else {

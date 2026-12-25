@@ -24,6 +24,10 @@ pub(crate) struct SmimeSendMaterial {
 pub(crate) struct SmimeReadMaterial {
     pub identities: Vec<SmimeCertificateRow>,
     pub anchors: Vec<Vec<u8>>,
+    /// Non-CA certificates the user imported. A signature made by one of
+    /// these exact certificates is trusted even when its private CA is not in
+    /// the OS root store.
+    pub trusted_certificates: Vec<Vec<u8>>,
     pub secrets: Arc<dyn SecretStore>,
 }
 
@@ -192,9 +196,18 @@ impl AccountService {
     }
 
     pub(crate) fn smime_read_material(&self) -> Result<SmimeReadMaterial, AppError> {
+        let mut trusted_certificates = Vec::new();
+        for row in self.storage.smime_list()? {
+            if row.trust_ca {
+                continue;
+            }
+            trusted_certificates.push(row.leaf_der);
+            trusted_certificates.extend(row.chain_der);
+        }
         Ok(SmimeReadMaterial {
             identities: self.storage.smime_identities()?,
             anchors: self.storage.smime_trust_anchors()?,
+            trusted_certificates,
             secrets: self.secrets.clone(),
         })
     }

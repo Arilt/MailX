@@ -180,7 +180,9 @@ impl MailxCore {
                 .map_err(|_| AppError::new(ErrorCode::NotFound))?
         };
         let material = self.accounts()?.smime_read_material()?;
-        let trust = smime::trust_store(&material.anchors).map_err(error)?;
+        let trust = smime::trust_store(&material.anchors)
+            .map_err(error)?
+            .with_trusted_certificates(&material.trusted_certificates);
         let identities = material
             .identities
             .into_iter()

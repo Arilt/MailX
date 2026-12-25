@@ -8,6 +8,8 @@ const ENVELOPED = 'application/pkcs7-mime'
 
 /** Cheap detection only; the core parses and validates the CMS payload. */
 export function looksSmime(email: EmailDetail): boolean {
+  if (email.smimeProtected === true) return true
+  // Older hosts only exposed the protocol part in `attachments`.
   return email.attachments.some((attachment) => {
     const type = attachment.mimeType.toLowerCase()
     return type === SIGNATURE || type === ENVELOPED || type === 'application/x-pkcs7-mime'

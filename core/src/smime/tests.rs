@@ -6,7 +6,7 @@ use super::certificate::LoadedCertificate;
 use super::cms::TrustStore;
 use super::types::{
     SmimeCipher, SmimeCredentialFormat, SmimeDigest, SmimeFailure, SmimeKeySource,
-    SmimeSignatureStatus,
+    SmimeMessageResult, SmimeSignatureStatus,
 };
 use super::{cms, mime};
 
@@ -17,6 +17,9 @@ const LEGACY_RC2_PFX: &[u8] = include_bytes!("fixtures/legacy-rc2.pfx");
 const LEGACY_BER_PFX: &[u8] = include_bytes!("fixtures/legacy-ber.pfx");
 const CA: &[u8] = include_bytes!("fixtures/ca.pem");
 const RECIPIENT: &[u8] = include_bytes!("fixtures/recipient.pem");
+const LEGACY_3DES_CMS: &[u8] = include_bytes!("fixtures/legacy-3des-cms.ber");
+const SKI_AES256_CMS: &[u8] = include_bytes!("fixtures/ski-aes256.der");
+const LEGACY_3DES_PLAINTEXT: &[u8] = b"hello legacy S/MIME\r\n";
 
 fn identity() -> LoadedCertificate {
     load(SmimeKeySource {
@@ -343,4 +346,89 @@ fn enveloped_data_without_originator_certificates_reports_no_public_certificate(
         cms::certificates_from_pkcs7(&encrypted),
         Err(SmimeFailure::NoPublicCertificate)
     );
+}
+
+#[test]
+fn outlook_style_3des_ber_cms_decrypts() {
+    let signer = identity();
+    let key = signer.private_key.clone().unwrap();
+    assert_eq!(
+        cms::decrypt(LEGACY_3DES_CMS, &[(signer, key.clone())]).unwrap(),
+        LEGACY_3DES_PLAINTEXT
+    );
+    assert!(matches!(
+        cms::decrypt(LEGACY_3DES_CMS, &[(recipient(), key)]),
+        Err(SmimeFailure::DecryptFailed)
+    ));
+}
+
+#[test]
+fn subject_key_identifier_aes_cms_decrypts() {
+    let signer = identity();
+    let key = signer.private_key.clone().unwrap();
+    assert_eq!(
+        cms::decrypt(SKI_AES256_CMS, &[(signer, key)]).unwrap(),
+        LEGACY_3DES_PLAINTEXT
+    );
+}
+
+#[test]
+fn imported_leaf_certificate_trusts_its_own_signatures() {
+    let signer = identity();
+    let entity = mime::signed_entity(MIME).unwrap();
+    let signature = cms::sign_detached(&entity, &signer, &[], SmimeDigest::Sha256).unwrap();
+    let system = cms::trust_store(&[]).unwrap();
+    assert!(matches!(
+        cms::verify_detached(&signature, &entity, &system, Some("lin@example.com")),
+        SmimeSignatureStatus::Untrusted { .. }
+    ));
+    let imported = system.with_trusted_certificates(&[signer.leaf.to_der().unwrap()]);
+    assert!(matches!(
+        cms::verify_detached(&signature, &entity, &imported, Some("lin@example.com")),
+        SmimeSignatureStatus::Valid { .. }
+    ));
+}
+
+#[test]
+fn decrypted_signed_message_hides_protocol_parts_from_attachments() {
+    let signer = identity();
+    let key = signer.private_key.clone().unwrap();
+    let entity = mime::signed_entity(MIME).unwrap();
+    let signature = cms::sign_detached(&entity, &signer, &[], SmimeDigest::Sha256).unwrap();
+    let signed = mime::sign(MIME, &entity, &signature, SmimeDigest::Sha256).unwrap();
+    let encrypted = cms::encrypt(
+        &signed,
+        &[recipient(), signer.clone()],
+        &[],
+        SmimeCipher::Aes128Cbc,
+    )
+    .unwrap();
+    let outer = mime::encrypt(&signed, &encrypted, SmimeCipher::Aes128Cbc).unwrap();
+    let trust = custom_trust().with_trusted_certificates(&[signer.leaf.to_der().unwrap()]);
+    let SmimeMessageResult::Decrypted { message } =
+        super::message::decrypt(&outer, &[(signer, key)], &trust).unwrap()
+    else {
+        panic!("expected decrypted message")
+    };
+    assert_eq!(message.attachment_count, 0);
+    assert!(message.attachments.is_empty());
+    assert!(matches!(
+        message.signature,
+        SmimeSignatureStatus::Valid { .. }
+    ));
+}
+
+#[test]
+fn protocol_mime_types_are_not_attachments() {
+    for mime in [
+        "application/pkcs7-mime",
+        "application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7m\"",
+        "application/x-pkcs7-mime",
+        "application/pkcs7-signature",
+        "application/x-pkcs7-signature; name=smime.p7s",
+    ] {
+        assert!(super::is_protocol_mime(mime));
+    }
+    assert!(!super::is_protocol_mime("application/pdf"));
+    assert!(!super::is_protocol_mime("text/plain"));
 }
