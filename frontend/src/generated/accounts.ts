@@ -1072,7 +1072,16 @@ receivedAs: string | null, replyTo: Array<MailAddress>,
 /**
  * `None` until `summary.body_state` is `ready`.
  */
-body: EmailBody | null, bodyFailure: BodyFailureCode | null, attachments: Array<AttachmentSummary>,
+body: EmailBody | null, bodyFailure: BodyFailureCode | null,
+/**
+ * User-facing attachments only; CMS `smime.p7s`/`smime.p7m` protocol
+ * parts are represented by `smime_protected` instead.
+ */
+attachments: Array<AttachmentSummary>,
+/**
+ * The MIME source carries an S/MIME signed or encrypted CMS part.
+ */
+smimeProtected?: boolean,
 /**
  * Validated `List-Unsubscribe` targets when the message provides one.
  */

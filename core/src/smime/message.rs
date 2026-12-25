@@ -54,13 +54,13 @@ pub(crate) fn decrypt(
         ),
         _ => SmimeSignatureStatus::Unsigned,
     };
-    let (text, attachment_count) = mime::decoded_mime_summary(&plaintext)?;
+    let (text, _) = mime::decoded_mime_summary(&plaintext)?;
     let rendered = crate::diagnostics::addon(
         || crate::mail::render::render(&plaintext, "smime").ok(),
         || None,
     )
     .ok_or(SmimeFailure::InvalidMime)?;
-    let attachments = crate::diagnostics::addon(
+    let mut attachments: Vec<SmimeDecryptedAttachment> = crate::diagnostics::addon(
         || crate::mail::render::attachment_contents(&plaintext).ok(),
         || None,
     )
@@ -72,6 +72,8 @@ pub(crate) fn decrypt(
         content_base64: STANDARD.encode(&attachment.bytes),
     })
     .collect();
+    attachments.retain(|attachment| !super::is_protocol_mime(&attachment.mime_type));
+    let attachment_count = attachments.len() as u32;
     Ok(SmimeMessageResult::Decrypted {
         message: SmimeDecryptedMessage {
             raw_mime_base64: STANDARD.encode(&plaintext),

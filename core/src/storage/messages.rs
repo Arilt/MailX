@@ -2068,7 +2068,7 @@ impl Storage {
             .map(|failure| serde_json::from_value(serde_json::Value::String(failure)))
             .transpose()
             .map_err(|_| AppError::new(ErrorCode::StorageIncompatible))?;
-        let (body, attachments) = if summary.body_state == BodyState::Ready {
+        let (body, attachments, smime_protected) = if summary.body_state == BodyState::Ready {
             // Do not select HTML even internally on the ordinary IPC read path.
             let stored = self.db.query_row(
                 "SELECT plain_text, sanitized_html IS NOT NULL, truncated, remote_images_blocked,
@@ -2117,7 +2117,7 @@ impl Storage {
                 summary.body_state = BodyState::Failed;
                 summary.offline_state = OfflineState::BodyUnavailable;
                 body_failure = Some(BodyFailureCode::Corrupt);
-                (None, vec![])
+                (None, vec![], false)
             } else {
                 let (body, sha256, raw_size) =
                     stored.ok_or_else(|| AppError::new(ErrorCode::StorageIncompatible))?;
@@ -2159,32 +2159,37 @@ impl Storage {
                     "SELECT part_index, filename, mime_type, size, is_inline FROM message_parts
                      WHERE message_id = ?1 ORDER BY part_index",
                 )?;
-                let attachments = statement
-                    .query_map([id], |row| {
-                        let index: i64 = row.get(0)?;
-                        let size: i64 = row.get(3)?;
-                        let size = u64::try_from(size)
-                            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(3, size))?;
-                        let mime_type: String = row.get(2)?;
-                        let filename = row
-                            .get::<_, Option<String>>(1)?
-                            .map(|name| {
-                                crate::mail::filename::repair_folded_extension(&name, &mime_type)
-                            })
-                            .unwrap_or_default();
-                        Ok(AttachmentSummary {
-                            id: format!("{id}:{index}"),
-                            filename,
-                            mime_type,
-                            size,
-                            is_inline: row.get(4)?,
+                let mut attachments = Vec::new();
+                let mut smime_protected = false;
+                let mut rows = statement.query([id])?;
+                while let Some(row) = rows.next()? {
+                    let index: i64 = row.get(0)?;
+                    let size: i64 = row.get(3)?;
+                    let size = u64::try_from(size)
+                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(3, size))?;
+                    let mime_type: String = row.get(2)?;
+                    if crate::smime::is_protocol_mime(&mime_type) {
+                        smime_protected = true;
+                        continue;
+                    }
+                    let filename = row
+                        .get::<_, Option<String>>(1)?
+                        .map(|name| {
+                            crate::mail::filename::repair_folded_extension(&name, &mime_type)
                         })
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                (Some(body), attachments)
+                        .unwrap_or_default();
+                    attachments.push(AttachmentSummary {
+                        id: format!("{id}:{index}"),
+                        filename,
+                        mime_type,
+                        size,
+                        is_inline: row.get(4)?,
+                    });
+                }
+                (Some(body), attachments, smime_protected)
             }
         } else {
-            (None, vec![])
+            (None, vec![], false)
         };
         let unsubscribe = list_unsubscribe
             .as_deref()
@@ -2198,6 +2203,7 @@ impl Storage {
             body,
             body_failure,
             attachments,
+            smime_protected,
             unsubscribe,
         }))
     }
@@ -2249,9 +2255,14 @@ impl Storage {
                 })
                 .collect()
         };
+        let smime_protected = rendered
+            .parts
+            .iter()
+            .any(|part| crate::smime::is_protocol_mime(&part.mime_type));
         let attachments = rendered
             .parts
             .iter()
+            .filter(|part| !crate::smime::is_protocol_mime(&part.mime_type))
             .map(|part| AttachmentSummary {
                 id: format!("{id}:{}", part.part_index),
                 filename: part
@@ -2280,6 +2291,7 @@ impl Storage {
             }),
             body_failure: None,
             attachments,
+            smime_protected,
             unsubscribe: None,
         })
     }

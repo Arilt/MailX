@@ -16,6 +16,7 @@ use cms::enveloped_data::{
 use cms::signed_data::{
     CertificateSet, EncapsulatedContentInfo, SignedData, SignerIdentifier, SignerInfo,
 };
+use const_oid::ObjectIdentifier;
 use der::asn1::{AnyRef, OctetString};
 use der::{Decode, Encode};
 use sha2::{Digest, Sha256, Sha384, Sha512};
@@ -35,6 +36,11 @@ use super::types::{
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TrustStore {
     pub anchors: Vec<Certificate>,
+    /// Certificates the user imported as known S/MIME identities or public
+    /// recipient certificates. A signature made by one of these exact
+    /// certificates is trusted without a CA path, since the user explicitly
+    /// added it; expiry and sender-address checks still apply.
+    pub trusted_certificates: Vec<Certificate>,
 }
 
 impl TrustStore {
@@ -50,7 +56,20 @@ impl TrustStore {
         for der in extra_certificates {
             anchors.push(Certificate::from_der(der).map_err(|_| SmimeFailure::CertificateInvalid)?);
         }
-        Ok(Self { anchors })
+        Ok(Self {
+            anchors,
+            trusted_certificates: Vec::new(),
+        })
+    }
+
+    /// Marks imported leaf and chain certificates as explicit signer trust.
+    pub(crate) fn with_trusted_certificates(mut self, certificates: &[Vec<u8>]) -> Self {
+        for der in certificates {
+            if let Ok(certificate) = Certificate::from_der(der) {
+                self.trusted_certificates.push(certificate);
+            }
+        }
+        self
     }
 }
 
@@ -233,7 +252,12 @@ pub(crate) fn verify_detached(
         .filter(|certificate| *certificate != &signer)
         .cloned()
         .collect();
-    if chain_trusts(&signer, &intermediates, trust) {
+    if trust
+        .trusted_certificates
+        .iter()
+        .any(|trusted| trusted == &signer)
+        || chain_trusts(&signer, &intermediates, trust)
+    {
         SmimeSignatureStatus::Valid { signer: info }
     } else {
         SmimeSignatureStatus::Untrusted { signer: info }
@@ -252,15 +276,15 @@ pub(crate) fn certificates_from_pkcs7(
         super::pfx::normalize_ber(encoded).map_err(|_| SmimeFailure::CertificateInvalid)?;
     let parsed =
         ContentInfo::from_der(&normalized).map_err(|_| SmimeFailure::CertificateInvalid)?;
-    let content_der = parsed
-        .content
-        .to_der()
-        .map_err(|_| SmimeFailure::CertificateInvalid)?;
     // `.p7s`/`.p7b`/`.p7c` are SignedData; `.p7m` may be SignedData (signed
     // message) or EnvelopedData (encrypted message). Only SignedData carries
     // the signer's public certificate; EnvelopedData can only offer certificates
     // explicitly placed in `originatorInfo`.
     let (leaf, certificates) = if parsed.content_type == const_oid::db::rfc5911::ID_SIGNED_DATA {
+        let content_der = parsed
+            .content
+            .to_der()
+            .map_err(|_| SmimeFailure::CertificateInvalid)?;
         let signed =
             SignedData::from_der(&content_der).map_err(|_| SmimeFailure::CertificateInvalid)?;
         let certificates = embedded_certificates(&signed);
@@ -272,6 +296,13 @@ pub(crate) fn certificates_from_pkcs7(
         // BER segmented OCTET STRINGs in the encrypted payload can defeat
         // strict DER decoding; either way, an EnvelopedData without an
         // `originatorInfo` certificate set has no public key to import.
+        let cms =
+            super::pfx::normalize_cms_ber(encoded).map_err(|_| SmimeFailure::CertificateInvalid)?;
+        let cms_info = ContentInfo::from_der(&cms).map_err(|_| SmimeFailure::CertificateInvalid)?;
+        let content_der = cms_info
+            .content
+            .to_der()
+            .map_err(|_| SmimeFailure::CertificateInvalid)?;
         let certificates = EnvelopedData::from_der(&content_der)
             .ok()
             .and_then(|enveloped| enveloped.originator_info)
@@ -639,7 +670,7 @@ pub(crate) fn decrypt(
     identities: &[(LoadedCertificate, SmimePrivateKey)],
 ) -> Result<Vec<u8>, SmimeFailure> {
     let normalized =
-        super::pfx::normalize_ber(encrypted_der).map_err(|_| SmimeFailure::InvalidMime)?;
+        super::pfx::normalize_cms_ber(encrypted_der).map_err(|_| SmimeFailure::InvalidMime)?;
     let parsed = ContentInfo::from_der(&normalized).map_err(|_| SmimeFailure::InvalidMime)?;
     if parsed.content_type != const_oid::db::rfc5911::ID_ENVELOPED_DATA {
         return Err(SmimeFailure::InvalidMime);
@@ -652,52 +683,141 @@ pub(crate) fn decrypt(
     let Some(encrypted_content) = enveloped.encrypted_content.encrypted_content.as_ref() else {
         return Err(SmimeFailure::DecryptFailed);
     };
-    let algorithm = enveloped.encrypted_content.content_enc_alg.oid;
-    let (key_len, iv_len) = match algorithm {
-        const_oid::db::rfc5911::ID_AES_128_CBC => (16_usize, 16_usize),
-        const_oid::db::rfc5911::ID_AES_192_CBC => (24_usize, 16_usize),
-        const_oid::db::rfc5911::ID_AES_256_CBC => (32_usize, 16_usize),
-        _ => return Err(SmimeFailure::UnsupportedAlgorithm),
-    };
-    // RFC 3560 / RFC 5751: the AES-CBC IV travels in the content-encryption
-    // algorithm parameters as an OCTET STRING, not prefixed to the ciphertext.
-    let iv = match enveloped
-        .encrypted_content
-        .content_enc_alg
-        .parameters
-        .as_ref()
-    {
-        Some(parameters) => {
-            let parameters_der = parameters.to_der().map_err(|_| SmimeFailure::InvalidMime)?;
-            OctetString::from_der(&parameters_der)
-                .map_err(|_| SmimeFailure::InvalidMime)?
-                .as_bytes()
-                .to_vec()
-        }
-        None => return Err(SmimeFailure::InvalidMime),
-    };
-    if iv.len() != iv_len {
-        return Err(SmimeFailure::InvalidMime);
-    }
+    let (cipher, iv) = content_cipher(&enveloped.encrypted_content)?;
     let body = encrypted_content.as_bytes();
-    if body.is_empty() || body.len() % 16 != 0 {
+    if body.is_empty() || body.len() % cipher.block_len() != 0 {
         return Err(SmimeFailure::DecryptFailed);
     }
     for (identity, private_key) in identities {
         let Some(content_key) = recover_content_key(&enveloped, identity, private_key) else {
             continue;
         };
-        if content_key.len() != key_len {
+        if content_key.len() != cipher.key_len() {
             continue;
         }
-        if let Some(plaintext) = aes_cbc_decrypt(&content_key, &iv, body) {
+        if let Some(plaintext) = decrypt_content(cipher, &content_key, &iv, body) {
             return Ok(plaintext);
         }
     }
     Err(SmimeFailure::DecryptFailed)
 }
 
-/// Recovers the content-encryption key for one recipient.
+/// Content-encryption algorithms commonly found in S/MIME mail. Outlook
+/// traditionally encrypts mail with 3DES (`des-ede3-cbc`) even when the
+/// recipient certificate is RSA-2048/AES-capable, and legacy gateways still
+/// emit RC2-CBC, so AES alone is not enough to read real incoming mail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContentCipher {
+    Aes128,
+    Aes192,
+    Aes256,
+    DesEde3,
+    Des,
+    Rc2 { key_len: usize },
+}
+
+impl ContentCipher {
+    fn key_len(self) -> usize {
+        match self {
+            Self::Aes128 => 16,
+            Self::Aes192 => 24,
+            Self::Aes256 => 32,
+            Self::DesEde3 => 24,
+            Self::Des => 8,
+            Self::Rc2 { key_len } => key_len,
+        }
+    }
+
+    fn block_len(self) -> usize {
+        match self {
+            Self::Aes128 | Self::Aes192 | Self::Aes256 => 16,
+            Self::DesEde3 | Self::Des | Self::Rc2 { .. } => 8,
+        }
+    }
+}
+
+/// RC2-CBC parameters (RFC 8018 Appendix B.2.3). The optional version maps
+/// to an effective key length; IV always follows.
+struct Rc2CmsParameters {
+    version: Option<i32>,
+    iv: Vec<u8>,
+}
+
+impl<'a> der::DecodeValue<'a> for Rc2CmsParameters {
+    fn decode_value<R: der::Reader<'a>>(reader: &mut R, header: der::Header) -> der::Result<Self> {
+        use der::Reader;
+        reader.read_nested(header.length, |reader| {
+            let version = if reader.peek_tag()? == der::Tag::Integer {
+                Some(reader.decode::<i32>()?)
+            } else {
+                None
+            };
+            let iv = reader.decode::<OctetString>()?.as_bytes().to_vec();
+            Ok(Self { version, iv })
+        })
+    }
+}
+
+impl der::FixedTag for Rc2CmsParameters {
+    const TAG: der::Tag = der::Tag::Sequence;
+}
+
+fn octet_parameters(parameters: Option<&der::asn1::Any>) -> Result<Vec<u8>, SmimeFailure> {
+    let parameters = parameters.ok_or(SmimeFailure::InvalidMime)?;
+    let der = parameters.to_der().map_err(|_| SmimeFailure::InvalidMime)?;
+    let octets = OctetString::from_der(&der).map_err(|_| SmimeFailure::InvalidMime)?;
+    Ok(octets.as_bytes().to_vec())
+}
+
+fn content_cipher(
+    info: &cms::enveloped_data::EncryptedContentInfo,
+) -> Result<(ContentCipher, Vec<u8>), SmimeFailure> {
+    let algorithm = info.content_enc_alg.oid;
+    let params = info.content_enc_alg.parameters.as_ref();
+    let (cipher, iv) = if algorithm == const_oid::db::rfc5911::ID_AES_128_CBC {
+        (ContentCipher::Aes128, octet_parameters(params)?)
+    } else if algorithm == const_oid::db::rfc5911::ID_AES_192_CBC {
+        (ContentCipher::Aes192, octet_parameters(params)?)
+    } else if algorithm == const_oid::db::rfc5911::ID_AES_256_CBC {
+        (ContentCipher::Aes256, octet_parameters(params)?)
+    } else if algorithm == DES_EDE3_CBC {
+        (ContentCipher::DesEde3, octet_parameters(params)?)
+    } else if algorithm == DES_CBC {
+        (ContentCipher::Des, octet_parameters(params)?)
+    } else if algorithm == RC2_CBC {
+        let parameters = params.ok_or(SmimeFailure::InvalidMime)?;
+        let der = parameters.to_der().map_err(|_| SmimeFailure::InvalidMime)?;
+        let parsed = Rc2CmsParameters::from_der(&der).map_err(|_| SmimeFailure::InvalidMime)?;
+        // RFC 8018 Appendix B.2.3: parameter version 160 -> 40-bit,
+        // 120 -> 64-bit, 58 -> 128-bit, 40 -> 160-bit key.
+        let key_len = match parsed.version {
+            Some(160) => 5,
+            Some(120) => 8,
+            Some(58) => 16,
+            Some(40) => 20,
+            None => 16,
+            _ => return Err(SmimeFailure::UnsupportedAlgorithm),
+        };
+        (ContentCipher::Rc2 { key_len }, parsed.iv)
+    } else {
+        return Err(SmimeFailure::UnsupportedAlgorithm);
+    };
+    // RFC 3560 / RFC 5751: the CBC IV travels in the algorithm parameters as
+    // an OCTET STRING, not prefixed to the ciphertext.
+    let expected_iv = if cipher.block_len() == 16 { 16 } else { 8 };
+    if iv.len() != expected_iv {
+        return Err(SmimeFailure::InvalidMime);
+    }
+    Ok((cipher, iv))
+}
+
+const DES_EDE3_CBC: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.3.7");
+const DES_CBC: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.14.3.2.7");
+const RC2_CBC: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.3.2");
+
+/// Recovers the content-encryption key for one recipient. Multiple recipient
+/// entries are tried independently: a key entry for another certificate or a
+/// malformed recipient must not stop the loop before the matching identity.
 fn recover_content_key(
     enveloped: &EnvelopedData,
     identity: &LoadedCertificate,
@@ -707,25 +827,93 @@ fn recover_content_key(
         return None;
     };
     for recipient in enveloped.recip_infos.0.iter() {
-        let RecipientInfo::Ktri(KeyTransRecipientInfo { rid, enc_key, .. }) = recipient else {
+        let RecipientInfo::Ktri(info) = recipient else {
             continue;
         };
-        let RecipientIdentifier::IssuerAndSerialNumber(identifier) = rid else {
-            continue;
-        };
-        if identifier.issuer != identity.leaf.tbs_certificate.issuer
-            || identifier.serial_number != identity.leaf.tbs_certificate.serial_number
-        {
+        if !recipient_matches(info, identity) {
             continue;
         }
-        let encrypted = enc_key.as_bytes();
-        use rsa::traits::Decryptor;
-        let decrypted = rsa::pkcs1v15::DecryptingKey::new(private.clone())
-            .decrypt(encrypted)
-            .ok()?;
-        return Some(decrypted);
+        let encrypted = info.enc_key.as_bytes();
+        let decrypted = if info.key_enc_alg.oid == const_oid::db::rfc5912::RSA_ENCRYPTION {
+            use rsa::traits::Decryptor;
+            rsa::pkcs1v15::DecryptingKey::new(private.clone())
+                .decrypt(encrypted)
+                .ok()
+        } else if info.key_enc_alg.oid == const_oid::db::rfc5912::ID_RSAES_OAEP {
+            rsa_oaep_decrypt(private, encrypted)
+        } else {
+            None
+        };
+        if let Some(key) = decrypted {
+            return Some(key);
+        }
     }
     None
+}
+
+/// RecipientInfo may identify the recipient by issuer+serial or by the
+/// certificate's SubjectKeyIdentifier (Outlook/Exchange and Apple Mail use
+/// both forms in practice).
+fn recipient_matches(info: &KeyTransRecipientInfo, identity: &LoadedCertificate) -> bool {
+    match &info.rid {
+        RecipientIdentifier::IssuerAndSerialNumber(identifier) => {
+            identifier.issuer == identity.leaf.tbs_certificate.issuer
+                && identifier.serial_number == identity.leaf.tbs_certificate.serial_number
+        }
+        RecipientIdentifier::SubjectKeyIdentifier(identifier) => identity
+            .leaf
+            .tbs_certificate
+            .get::<SubjectKeyIdentifier>()
+            .ok()
+            .flatten()
+            .is_some_and(|(_, extension)| extension.0 == identifier.0),
+    }
+}
+
+/// Tries the OAEP hash variants a sender can select (default SHA-1, modern
+/// clients SHA-256). OAEP's integrity check rejects mismatched variants.
+fn rsa_oaep_decrypt(private: &rsa::RsaPrivateKey, encrypted: &[u8]) -> Option<Vec<u8>> {
+    use rsa::oaep::DecryptingKey;
+    use rsa::traits::Decryptor;
+    DecryptingKey::<sha1::Sha1>::new(private.clone())
+        .decrypt(encrypted)
+        .ok()
+        .or_else(|| {
+            DecryptingKey::<Sha256>::new(private.clone())
+                .decrypt(encrypted)
+                .ok()
+        })
+        .or_else(|| {
+            DecryptingKey::<Sha384>::new(private.clone())
+                .decrypt(encrypted)
+                .ok()
+        })
+        .or_else(|| {
+            DecryptingKey::<Sha512>::new(private.clone())
+                .decrypt(encrypted)
+                .ok()
+        })
+}
+
+fn decrypt_content(cipher: ContentCipher, key: &[u8], iv: &[u8], body: &[u8]) -> Option<Vec<u8>> {
+    use cbc02::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
+    match cipher {
+        ContentCipher::Aes128 | ContentCipher::Aes192 | ContentCipher::Aes256 => {
+            aes_cbc_decrypt(key, iv, body)
+        }
+        ContentCipher::DesEde3 => cbc02::Decryptor::<des::TdesEde3>::new_from_slices(key, iv)
+            .ok()?
+            .decrypt_padded_vec::<Pkcs7>(body)
+            .ok(),
+        ContentCipher::Des => cbc02::Decryptor::<des::Des>::new_from_slices(key, iv)
+            .ok()?
+            .decrypt_padded_vec::<Pkcs7>(body)
+            .ok(),
+        ContentCipher::Rc2 { .. } => cbc02::Decryptor::<rc2::Rc2>::new_from_slices(key, iv)
+            .ok()?
+            .decrypt_padded_vec::<Pkcs7>(body)
+            .ok(),
+    }
 }
 
 /// Decrypts an AES-CBC ciphertext with PKCS#7 padding.
