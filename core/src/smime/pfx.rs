@@ -111,11 +111,8 @@ fn ber_tlv<'a>(
             return Err(SmimeFailure::CertificateInvalid);
         }
         let mut children = Vec::new();
-        loop {
-            match ber_tlv(input, pos, true, depth + 1)? {
-                Some(child) => children.extend_from_slice(&encode_ber_tlv(&child)?),
-                None => break,
-            }
+        while let Some(child) = ber_tlv(input, pos, true, depth + 1)? {
+            children.extend_from_slice(&encode_ber_tlv(&child)?);
         }
         children
     } else {
