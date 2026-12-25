@@ -13,6 +13,7 @@ const PEM: &[u8] = include_bytes!("fixtures/identity-chain.pem");
 const PFX: &[u8] = include_bytes!("fixtures/identity.pfx");
 const LEGACY_3DES_PFX: &[u8] = include_bytes!("fixtures/legacy-3des.pfx");
 const LEGACY_RC2_PFX: &[u8] = include_bytes!("fixtures/legacy-rc2.pfx");
+const LEGACY_BER_PFX: &[u8] = include_bytes!("fixtures/legacy-ber.pfx");
 const CA: &[u8] = include_bytes!("fixtures/ca.pem");
 const RECIPIENT: &[u8] = include_bytes!("fixtures/recipient.pem");
 
@@ -108,6 +109,21 @@ fn legacy_rc2_p12_archives_import() {
         name: "legacy-rc2".into(),
         format: None,
         certificate_base64: STANDARD.encode(LEGACY_RC2_PFX),
+        private_key_base64: None,
+        password: Some(crate::secrets::SecretValue::new("mailx-test-only".into())),
+        trust_ca: false,
+    })
+    .unwrap();
+    pfx.check_private_key().unwrap();
+    assert_eq!(pfx.email_addresses(), vec!["lin@example.com"]);
+}
+
+#[test]
+fn ber_indefinite_length_p12_archives_import() {
+    let pfx = load(SmimeKeySource {
+        name: "legacy-ber".into(),
+        format: None,
+        certificate_base64: STANDARD.encode(LEGACY_BER_PFX),
         private_key_base64: None,
         password: Some(crate::secrets::SecretValue::new("mailx-test-only".into())),
         trust_ca: false,

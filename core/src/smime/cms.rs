@@ -173,7 +173,10 @@ pub(crate) fn verify_detached(
     trust: &TrustStore,
     expected_sender: Option<&str>,
 ) -> SmimeSignatureStatus {
-    let Ok(parsed) = ContentInfo::from_der(signature_der) else {
+    let Ok(signature_der) = super::pfx::normalize_ber(signature_der) else {
+        return SmimeSignatureStatus::Unsupported;
+    };
+    let Ok(parsed) = ContentInfo::from_der(&signature_der) else {
         return SmimeSignatureStatus::Unsupported;
     };
     if parsed.content_type != const_oid::db::rfc5911::ID_SIGNED_DATA {
@@ -243,7 +246,10 @@ pub(crate) fn verify_detached(
 pub(crate) fn certificates_from_pkcs7(
     encoded: &[u8],
 ) -> Result<(Certificate, Vec<Certificate>), SmimeFailure> {
-    let parsed = ContentInfo::from_der(encoded).map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let normalized =
+        super::pfx::normalize_ber(encoded).map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let parsed =
+        ContentInfo::from_der(&normalized).map_err(|_| SmimeFailure::CertificateInvalid)?;
     if parsed.content_type != const_oid::db::rfc5911::ID_SIGNED_DATA {
         return Err(SmimeFailure::CertificateInvalid);
     }
@@ -604,7 +610,9 @@ pub(crate) fn decrypt(
     encrypted_der: &[u8],
     identities: &[(LoadedCertificate, SmimePrivateKey)],
 ) -> Result<Vec<u8>, SmimeFailure> {
-    let parsed = ContentInfo::from_der(encrypted_der).map_err(|_| SmimeFailure::InvalidMime)?;
+    let normalized =
+        super::pfx::normalize_ber(encrypted_der).map_err(|_| SmimeFailure::InvalidMime)?;
+    let parsed = ContentInfo::from_der(&normalized).map_err(|_| SmimeFailure::InvalidMime)?;
     if parsed.content_type != const_oid::db::rfc5911::ID_ENVELOPED_DATA {
         return Err(SmimeFailure::InvalidMime);
     }

@@ -57,14 +57,20 @@ fn detect_format(bytes: &[u8]) -> DetectedFormat {
     {
         return DetectedFormat::Pkcs7;
     }
-    if let Ok(content) = ContentInfo::from_der(bytes) {
+    // Windows/Outlook and older OpenSSL writers emit BER indefinite lengths.
+    // Normalize before sniffing so those archives are recognized as PFX/PKCS#7
+    // instead of falling through to the plain DER certificate parser.
+    let Ok(normalized) = super::pfx::normalize_ber(bytes) else {
+        return DetectedFormat::Der;
+    };
+    if let Ok(content) = ContentInfo::from_der(&normalized) {
         if content.content_type == const_oid::db::rfc5911::ID_SIGNED_DATA {
             return DetectedFormat::Pkcs7;
         }
-        if Pfx::from_der(bytes).is_ok() {
+        if Pfx::from_der(&normalized).is_ok() {
             return DetectedFormat::Pfx;
         }
-    } else if Pfx::from_der(bytes).is_ok() {
+    } else if Pfx::from_der(&normalized).is_ok() {
         return DetectedFormat::Pfx;
     }
     DetectedFormat::Der
