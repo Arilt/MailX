@@ -3,8 +3,9 @@ import { HugeiconsIcon } from '@hugeicons/react'
 import { Certificate01Icon, SquareLock02Icon } from '@hugeicons/core-free-icons'
 import { t } from '@/i18n'
 import { Button } from '@/components/ui/button'
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { cn } from '@/lib/utils'
 import type { ComposeSmime } from './use-compose-smime'
 
 export function SmimeSendMenu({ smime, disabled }: { smime: ComposeSmime; disabled?: boolean }) {
@@ -12,15 +13,19 @@ export function SmimeSendMenu({ smime, disabled }: { smime: ComposeSmime; disabl
   const label = smime.mode === 'signAndEncrypt' ? t('composer:smime.signAndEncrypt')
     : smime.mode === 'encrypt' ? t('composer:smime.encrypt')
       : smime.mode === 'sign' ? t('composer:smime.sign') : t('composer:smime.off')
+  const menuLabel = t('composer:smime.menu', { state: label })
   return (
     <DropdownMenu>
       <DropdownMenuTrigger render={<Button type="button" variant="ghost" size="sm" disabled={disabled}
-        className="h-8 gap-1.5 px-2.5 text-sm font-normal" aria-label={t('composer:smime.menu', { state: label })} />}>
-        <HugeiconsIcon icon={smime.mode === 'encrypt' || smime.mode === 'signAndEncrypt' ? SquareLock02Icon : Certificate01Icon} className="size-4" aria-hidden />
-        <span>S/MIME · {label}</span>
+        className={cn('h-8 max-w-44 gap-1.5 px-2.5 text-sm font-normal', smime.mode === 'off' ? 'text-muted-foreground hover:text-foreground' : 'text-foreground')}
+        aria-label={menuLabel} title={menuLabel} />}>
+        <HugeiconsIcon icon={smime.mode === 'encrypt' || smime.mode === 'signAndEncrypt' ? SquareLock02Icon : Certificate01Icon} className="size-4 shrink-0" aria-hidden />
+        <span className="truncate">S/MIME · {label}</span>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" side="top" className="w-64">
-        <DropdownMenuLabel>S/MIME</DropdownMenuLabel>
+        <DropdownMenuGroup>
+          <DropdownMenuLabel>S/MIME</DropdownMenuLabel>
+        </DropdownMenuGroup>
         {(['off', 'sign', 'encrypt', 'signAndEncrypt'] as const).map((mode) => (
           <DropdownMenuItem key={mode} onClick={() => smime.setMode(mode)}>{t(`composer:smime.${mode}`)}</DropdownMenuItem>
         ))}

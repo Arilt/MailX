@@ -78,6 +78,7 @@ pub(crate) fn protect(
 pub(crate) fn failure(error: SmimeFailure) -> AppError {
     let code = match error {
         SmimeFailure::WrongPassword => crate::ErrorCode::SmimeWrongPassword,
+        SmimeFailure::NoPublicCertificate => crate::ErrorCode::SmimeNoPublicCertificate,
         SmimeFailure::CertificateMissing
         | SmimeFailure::PrivateKeyMissing
         | SmimeFailure::PrivateKeyMismatch
