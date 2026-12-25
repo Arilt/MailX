@@ -13,7 +13,9 @@ use cms::content_info::ContentInfo;
 use cms::enveloped_data::{
     EnvelopedData, KeyTransRecipientInfo, RecipientIdentifier, RecipientInfo,
 };
-use cms::signed_data::{EncapsulatedContentInfo, SignedData, SignerIdentifier, SignerInfo};
+use cms::signed_data::{
+    CertificateSet, EncapsulatedContentInfo, SignedData, SignerIdentifier, SignerInfo,
+};
 use der::asn1::{AnyRef, OctetString};
 use der::{Decode, Encode};
 use sha2::{Digest, Sha256, Sha384, Sha512};
@@ -250,22 +252,43 @@ pub(crate) fn certificates_from_pkcs7(
         super::pfx::normalize_ber(encoded).map_err(|_| SmimeFailure::CertificateInvalid)?;
     let parsed =
         ContentInfo::from_der(&normalized).map_err(|_| SmimeFailure::CertificateInvalid)?;
-    if parsed.content_type != const_oid::db::rfc5911::ID_SIGNED_DATA {
-        return Err(SmimeFailure::CertificateInvalid);
-    }
     let content_der = parsed
         .content
         .to_der()
         .map_err(|_| SmimeFailure::CertificateInvalid)?;
-    let signed =
-        SignedData::from_der(&content_der).map_err(|_| SmimeFailure::CertificateInvalid)?;
-    let certificates = embedded_certificates(&signed);
+    // `.p7s`/`.p7b`/`.p7c` are SignedData; `.p7m` may be SignedData (signed
+    // message) or EnvelopedData (encrypted message). Only SignedData carries
+    // the signer's public certificate; EnvelopedData can only offer certificates
+    // explicitly placed in `originatorInfo`.
+    let (leaf, certificates) = if parsed.content_type == const_oid::db::rfc5911::ID_SIGNED_DATA {
+        let signed =
+            SignedData::from_der(&content_der).map_err(|_| SmimeFailure::CertificateInvalid)?;
+        let certificates = embedded_certificates(&signed);
+        let leaf = signer_certificate(&signed, &certificates)
+            .or_else(|| certificates.first().cloned())
+            .ok_or(SmimeFailure::CertificateMissing)?;
+        (leaf, certificates)
+    } else if parsed.content_type == const_oid::db::rfc5911::ID_ENVELOPED_DATA {
+        // BER segmented OCTET STRINGs in the encrypted payload can defeat
+        // strict DER decoding; either way, an EnvelopedData without an
+        // `originatorInfo` certificate set has no public key to import.
+        let certificates = EnvelopedData::from_der(&content_der)
+            .ok()
+            .and_then(|enveloped| enveloped.originator_info)
+            .and_then(|info| info.certs)
+            .map(|certs| certificate_set(&certs))
+            .unwrap_or_default();
+        let leaf = certificates
+            .first()
+            .cloned()
+            .ok_or(SmimeFailure::NoPublicCertificate)?;
+        (leaf, certificates)
+    } else {
+        return Err(SmimeFailure::CertificateInvalid);
+    };
     if certificates.len() > MAX_SMIME_CERT_CHAIN + 1 {
         return Err(SmimeFailure::CertificateInvalid);
     }
-    let leaf = signer_certificate(&signed, &certificates)
-        .or_else(|| certificates.first().cloned())
-        .ok_or(SmimeFailure::CertificateMissing)?;
     let mut chain = Vec::new();
     let mut seen = Vec::new();
     let leaf_der = leaf
@@ -290,11 +313,16 @@ pub(crate) fn certificates_from_pkcs7(
 
 /// Returns the certificates embedded in a `SignedData` object.
 fn embedded_certificates(signed: &SignedData) -> Vec<Certificate> {
-    let Some(certificates) = signed.certificates.as_ref() else {
-        return Vec::new();
-    };
-    certificates
-        .0
+    signed
+        .certificates
+        .as_ref()
+        .map(certificate_set)
+        .unwrap_or_default()
+}
+
+/// Extracts X.509 certificates from a CMS `CertificateSet`.
+fn certificate_set(set: &CertificateSet) -> Vec<Certificate> {
+    set.0
         .iter()
         .filter_map(|choice| match choice {
             CertificateChoices::Certificate(certificate) => Some(certificate.clone()),

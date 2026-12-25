@@ -37,7 +37,7 @@ describe('S/MIME certificate manager', () => {
     const user = userEvent.setup()
     render(<SmimePane client={client} />)
     await user.upload(await screen.findByLabelText('证书或密钥文件'), new File(['pkcs7'], 'message.p7s'))
-    expect(screen.getByText('已识别：P7S/P7B/P7C，将导入公开证书')).toBeInTheDocument()
+    expect(screen.getByText('已识别：P7S/P7B/P7C/P7M，将提取公开证书')).toBeInTheDocument()
     expect(screen.queryByLabelText('私钥（可选，用于签名/解密）')).not.toBeInTheDocument()
     expect(screen.queryByLabelText('证书密码（PFX/P12 或加密私钥）')).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '导入证书' }))
@@ -58,6 +58,24 @@ describe('S/MIME certificate manager', () => {
     expect(screen.getByText('已识别：PFX/P12，请输入导出密码')).toBeInTheDocument()
     expect(screen.queryByLabelText('私钥（可选，用于签名/解密）')).not.toBeInTheDocument()
     expect(screen.getByLabelText('证书密码（PFX/P12 或加密私钥）')).toBeInTheDocument()
+  })
+
+  it('recognizes P7M as a public-certificate container without asking for a password', async () => {
+    const client = testClient([exampleAccount()])
+    client.smimeState.mockResolvedValue([])
+    client.importSmimeCertificate.mockResolvedValue(certificate)
+    const user = userEvent.setup()
+    render(<SmimePane client={client} />)
+    await user.upload(await screen.findByLabelText('证书或密钥文件'), new File(['pkcs7'], 'smime.p7m'))
+    expect(screen.getByText('已识别：P7S/P7B/P7C/P7M，将提取公开证书')).toBeInTheDocument()
+    expect(screen.queryByLabelText('证书密码（PFX/P12 或加密私钥）')).not.toBeInTheDocument()
+  })
+
+  it('marks imported expired certificates clearly', async () => {
+    const client = testClient([exampleAccount()])
+    client.smimeState.mockResolvedValue([{ ...certificate, notAfter: '2020-01-01T00:00:00Z', canSign: false, canEncrypt: false }])
+    render(<SmimePane client={client} />)
+    expect(await screen.findByText('已过期')).toBeInTheDocument()
   })
 
   it('requires confirmation before deleting a private identity', async () => {

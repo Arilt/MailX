@@ -5,7 +5,8 @@ use x509_cert::Certificate;
 use super::certificate::LoadedCertificate;
 use super::cms::TrustStore;
 use super::types::{
-    SmimeCipher, SmimeCredentialFormat, SmimeDigest, SmimeKeySource, SmimeSignatureStatus,
+    SmimeCipher, SmimeCredentialFormat, SmimeDigest, SmimeFailure, SmimeKeySource,
+    SmimeSignatureStatus,
 };
 use super::{cms, mime};
 
@@ -323,4 +324,23 @@ fn expired_certificate_reports_the_expired_status() {
         cms::verify_detached(&signature, &entity, &trust, Some("expired@example.com")),
         SmimeSignatureStatus::Expired { .. }
     ));
+}
+
+#[test]
+fn expired_certificates_are_importable_but_never_usable_for_new_mail() {
+    let expired = expired_certificate();
+    let info = expired.info("id", "old", false, "2020-01-01T00:00:00Z");
+    assert_eq!(info.email_addresses, vec!["expired@example.com".to_owned()]);
+    assert!(!info.can_sign);
+    assert!(!info.can_encrypt);
+}
+
+#[test]
+fn enveloped_data_without_originator_certificates_reports_no_public_certificate() {
+    let recipient = identity();
+    let encrypted = cms::encrypt(b"secret", &[recipient], &[], SmimeCipher::Aes256Cbc).unwrap();
+    assert_eq!(
+        cms::certificates_from_pkcs7(&encrypted),
+        Err(SmimeFailure::NoPublicCertificate)
+    );
 }

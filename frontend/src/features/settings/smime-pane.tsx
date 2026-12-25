@@ -32,7 +32,7 @@ function certificateFileKind(file: File | null): CertificateFileKind {
   if (!file) return 'unknown'
   const extension = file.name.split('.').pop()?.toLowerCase() ?? ''
   if (extension === 'pfx' || extension === 'p12') return 'pfx'
-  if (extension === 'p7s' || extension === 'p7b' || extension === 'p7c') return 'pkcs7'
+  if (extension === 'p7s' || extension === 'p7b' || extension === 'p7c' || extension === 'p7m') return 'pkcs7'
   if (extension === 'der' || extension === 'cer') return 'der'
   if (extension === 'pem' || extension === 'crt' || extension === 'key') return 'pem'
   return 'unknown'
@@ -42,6 +42,7 @@ export function SmimePane({ client }: { client: MailxClient }) {
   useTranslation()
   const queryClient = useQueryClient()
   const query = useQuery({ queryKey: smimeKeys.state, queryFn: () => client.smimeState() })
+  const [now] = useState(() => Date.now())
   const [name, setName] = useState('')
   const [trustCa, setTrustCa] = useState(false)
   const [password, setPassword] = useState('')
@@ -99,7 +100,7 @@ export function SmimePane({ client }: { client: MailxClient }) {
           </label>
           <div className="space-y-2">
             <Label htmlFor="smime-certificate">{t('settings:smime.certificate')}</Label>
-            <Input ref={certificateInput} id="smime-certificate" type="file" accept=".pem,.crt,.cer,.der,.pfx,.p12,.p7s,.p7b,.p7c" onChange={(event) => {
+            <Input ref={certificateInput} id="smime-certificate" type="file" accept=".pem,.crt,.cer,.der,.pfx,.p12,.p7s,.p7b,.p7c,.p7m" onChange={(event) => {
               setCertificate(event.target.files?.[0] ?? null)
               setPrivateKey(null)
               setPassword('')
@@ -133,6 +134,7 @@ export function SmimePane({ client }: { client: MailxClient }) {
                 <div className="flex flex-wrap items-center gap-2"><span className="truncate text-sm font-medium">{certificate.name}</span>
                   {certificate.trustCa && <Badge variant="secondary">CA</Badge>}
                   {certificate.hasPrivateKey && <Badge variant="secondary">{t('settings:smime.privateKeyBadge')}</Badge>}
+                  {new Date(certificate.notAfter).getTime() < now && <Badge variant="destructive">{t('settings:smime.expiredBadge')}</Badge>}
                 </div>
                 <p className="truncate text-xs text-muted-foreground">{certificate.emailAddresses.join(', ') || certificate.subject}</p>
                 <p className="font-mono text-[11px] break-all text-muted-foreground">{certificate.fingerprintSha256}</p>

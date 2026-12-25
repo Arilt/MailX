@@ -162,6 +162,8 @@ pub enum ErrorCode {
     SmimeWrongPassword,
     /// A certificate or private key is missing or malformed.
     SmimeCertificateInvalid,
+    /// A PKCS#7 file contains no importable public X.509 certificates.
+    SmimeNoPublicCertificate,
     /// An outgoing encrypted message lacks a recipient certificate.
     SmimeRecipientCertificateMissing,
     /// No local private key can decrypt the S/MIME message.
@@ -335,6 +337,9 @@ impl AppError {
             ErrorCode::SmimeFailed => "S/MIME 处理失败，请检查证书、密钥或邮件格式。",
             ErrorCode::SmimeWrongPassword => "证书密码错误，无法解锁私钥。",
             ErrorCode::SmimeCertificateInvalid => "证书或私钥格式无效，或者二者不匹配。",
+            ErrorCode::SmimeNoPublicCertificate => {
+                "此文件不包含可导入的公开证书。加密的 P7M 邮件没有附带公钥，请导入发件人签名邮件的 P7S 附件或证书文件。"
+            }
             ErrorCode::SmimeRecipientCertificateMissing => "缺少接收者证书，邮件未发送。",
             ErrorCode::SmimePrivateKeyMissing => "没有能解密这封 S/MIME 邮件的私钥。",
             ErrorCode::OpenPgpNoKeys => "没有找到可用的 OpenPGP 密钥。",

@@ -64,7 +64,9 @@ fn detect_format(bytes: &[u8]) -> DetectedFormat {
         return DetectedFormat::Der;
     };
     if let Ok(content) = ContentInfo::from_der(&normalized) {
-        if content.content_type == const_oid::db::rfc5911::ID_SIGNED_DATA {
+        if content.content_type == const_oid::db::rfc5911::ID_SIGNED_DATA
+            || content.content_type == const_oid::db::rfc5911::ID_ENVELOPED_DATA
+        {
             return DetectedFormat::Pkcs7;
         }
         if Pfx::from_der(&normalized).is_ok() {

@@ -13,6 +13,7 @@ use crate::{AppError, ErrorCode, MailxCore};
 fn error(failure: SmimeFailure) -> AppError {
     let code = match failure {
         SmimeFailure::WrongPassword => ErrorCode::SmimeWrongPassword,
+        SmimeFailure::NoPublicCertificate => ErrorCode::SmimeNoPublicCertificate,
         SmimeFailure::CertificateMissing
         | SmimeFailure::PrivateKeyMissing
         | SmimeFailure::PrivateKeyMismatch
@@ -45,10 +46,10 @@ impl MailxCore {
         if source.trust_ca {
             smime::cms::validate_trust_anchor(&certificate.leaf).map_err(error)?;
         }
-        let now = smime::certificate::now();
-        if !certificate.is_valid_at(&now) {
-            return Err(error(SmimeFailure::CertificateExpired));
-        }
+        // Expired certificates are importable so historical signed mail can
+        // still be verified and old encodings remain visible. `info()` marks
+        // them as `can_sign = false` / `can_encrypt = false`, and compose status
+        // therefore never selects them for new mail.
         let leaf_der = certificate
             .leaf
             .to_der()
