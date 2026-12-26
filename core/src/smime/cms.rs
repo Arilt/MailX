@@ -18,7 +18,7 @@ use cms::signed_data::{
 };
 use const_oid::ObjectIdentifier;
 use der::asn1::{AnyRef, OctetString};
-use der::{Decode, Encode};
+use der::{Decode, Encode, EncodePem};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use signature::Verifier;
 use spki::{AlgorithmIdentifierOwned, DecodePublicKey};
@@ -227,6 +227,9 @@ pub(crate) fn verify_detached(
         email_addresses: addresses.clone(),
         signing_time: signing_time(&signer_info),
         digest_algorithm: digest_name(&signer_info.digest_alg.oid),
+        not_before: super::certificate::not_before(&signer).to_rfc3339(),
+        not_after: super::certificate::not_after(&signer).to_rfc3339(),
+        certificate_pem: signer.to_pem(der::pem::LineEnding::LF).unwrap_or_default(),
     };
     // Prove content integrity first, independently of certificate trust.
     if !verify_signer(&signer_info, &signer, content) {

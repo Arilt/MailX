@@ -140,6 +140,12 @@ pub struct SmimeSignatureInfo {
     pub email_addresses: Vec<String>,
     pub signing_time: Option<String>,
     pub digest_algorithm: String,
+    /// Validity window of the signer certificate, RFC 3339 in UTC.
+    pub not_before: String,
+    pub not_after: String,
+    /// Public signer certificate (PEM). Safe to display, copy or import as a
+    /// recipient certificate; never contains a private key.
+    pub certificate_pem: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]

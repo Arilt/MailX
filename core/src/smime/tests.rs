@@ -432,3 +432,100 @@ fn protocol_mime_types_are_not_attachments() {
     assert!(!super::is_protocol_mime("application/pdf"));
     assert!(!super::is_protocol_mime("text/plain"));
 }
+
+#[test]
+fn encrypted_message_keeps_outer_subject_and_protected_headers() {
+    let signer = identity();
+    let entity = mime::protected_entity(MIME).unwrap();
+    let text = String::from_utf8_lossy(&entity);
+    assert!(text.contains("Content-Type: text/plain; charset=utf-8; protected-headers=\"v1\"\r\n"));
+    assert!(text.contains("Subject: test\r\n"));
+    assert!(text.contains("From: Lin <lin@example.com>\r\n"));
+    assert!(text.ends_with("\r\n\r\nhello S/MIME\r\n"));
+
+    let signature = cms::sign_detached(&entity, &signer, &[], SmimeDigest::Sha256).unwrap();
+    let signed = mime::signed_part(&entity, &signature, SmimeDigest::Sha256);
+    let encrypted = cms::encrypt(
+        &signed,
+        &[recipient(), signer.clone()],
+        &[],
+        SmimeCipher::Aes256Cbc,
+    )
+    .unwrap();
+    let outer = mime::encrypt(MIME, &encrypted, SmimeCipher::Aes256Cbc).unwrap();
+    let outer_text = String::from_utf8_lossy(&outer);
+    assert!(outer_text.contains("Subject: test\r\n"));
+    assert!(!outer_text.contains("Subject: ...\r\n"));
+    assert!(mime::is_protected_headers(&outer));
+    assert!(mime::is_protected_headers(&signed));
+
+    let key = signer.private_key.clone().unwrap();
+    let trust = custom_trust().with_trusted_certificates(&[signer.leaf.to_der().unwrap()]);
+    let SmimeMessageResult::Decrypted { message } =
+        super::message::decrypt(&outer, &[(signer, key)], &trust).unwrap()
+    else {
+        panic!("expected decrypted message")
+    };
+    assert_eq!(message.attachment_count, 0);
+    assert!(message.attachments.is_empty());
+    assert_eq!(message.subject.as_deref(), Some("test"));
+    assert!(message.text.contains("hello S/MIME"));
+    assert!(message.raw_mime_base64.len() > 100);
+    let SmimeSignatureStatus::Valid { signer } = message.signature else {
+        panic!("expected valid signature")
+    };
+    assert!(
+        signer
+            .certificate_pem
+            .starts_with("-----BEGIN CERTIFICATE-----")
+    );
+    assert!(!signer.certificate_pem.contains("PRIVATE KEY"));
+    assert!(signer.not_before.starts_with("20"));
+    assert!(signer.not_after.starts_with("20"));
+}
+
+#[test]
+fn encrypt_only_entity_carries_protected_subject_and_outer_subject() {
+    let signer = identity();
+    let entity = mime::protected_entity(MIME).unwrap();
+    let encrypted = cms::encrypt(
+        &entity,
+        &[recipient(), signer.clone()],
+        &[],
+        SmimeCipher::Aes128Cbc,
+    )
+    .unwrap();
+    let outer = mime::encrypt(MIME, &encrypted, SmimeCipher::Aes128Cbc).unwrap();
+    let outer_text = String::from_utf8_lossy(&outer);
+    assert!(outer_text.contains("Subject: test\r\n"));
+    assert!(!outer_text.contains("Subject: ...\r\n"));
+    assert!(mime::is_protected_headers(&outer));
+    assert!(!mime::is_protected_headers(MIME));
+    let key = signer.private_key.clone().unwrap();
+    let trust = cms::trust_store(&[]).unwrap();
+    let SmimeMessageResult::Decrypted { message } =
+        super::message::decrypt(&outer, &[(signer, key)], &trust).unwrap()
+    else {
+        panic!("expected decrypted message")
+    };
+    assert_eq!(message.subject.as_deref(), Some("test"));
+    assert!(message.text.contains("hello S/MIME"));
+}
+
+#[test]
+fn sealed_private_key_round_trips_through_pkcs8_protection() {
+    let signer = identity();
+    let original = signer
+        .private_key
+        .as_ref()
+        .unwrap()
+        .public_key_der()
+        .unwrap();
+    let (encrypted, password) = super::certificate::seal_private_key(&signer).unwrap();
+    let unsealed = super::certificate::unseal_private_key(&encrypted, &password).unwrap();
+    assert_eq!(unsealed.public_key_der().unwrap(), original);
+    assert!(matches!(
+        super::certificate::unseal_private_key(&encrypted, "wrong-password"),
+        Err(SmimeFailure::WrongPassword)
+    ));
+}

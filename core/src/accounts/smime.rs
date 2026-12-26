@@ -239,8 +239,6 @@ impl SmimeSendMaterial {
             .map_err(|_| AppError::new(ErrorCode::SmimeCertificateInvalid))?;
         let signer = crate::smime::compose::SignerMaterial {
             identity,
-            encrypted_key: encrypted,
-            protection_password: password,
             chain: self.identity.chain_der.clone(),
         };
         let recipients = self
