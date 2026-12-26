@@ -90,7 +90,12 @@ fn append_header(out: &mut Vec<u8>, name: &str, value: &str) {
     out.extend_from_slice(b"\r\n");
 }
 
-fn outer_headers(headers: &[Header<'_>], hide_subject: bool) -> Vec<u8> {
+/// Outer RFC 5322 headers. The Subject stays readable because standard
+/// S/MIME encrypts only the MIME body; hiding it in the outer header made
+/// recipients see `...` instead of the subject. For clients that support
+/// protected headers the real Subject also travels inside the encrypted
+/// entity (see [`protected_entity`]).
+fn outer_headers(headers: &[Header<'_>]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut version = false;
     for header in headers {
@@ -100,13 +105,9 @@ fn outer_headers(headers: &[Header<'_>], hide_subject: bool) -> Vec<u8> {
         if header.name == "mime-version" {
             version = true;
         }
-        if hide_subject && header.name == "subject" {
-            append_header(&mut out, "Subject", "...");
-        } else {
-            out.extend_from_slice(header.raw);
-            if !header.raw.ends_with(b"\r\n") {
-                out.extend_from_slice(b"\r\n");
-            }
+        out.extend_from_slice(header.raw);
+        if !header.raw.ends_with(b"\r\n") {
+            out.extend_from_slice(b"\r\n");
         }
     }
     if !version {
@@ -177,16 +178,53 @@ pub(crate) fn signed_entity(mime: &[u8]) -> Result<Vec<u8>, SmimeFailure> {
     Ok(entity)
 }
 
-/// Wraps an already-signed MIME entity in a detached CMS signature part.
-pub(crate) fn sign(
-    mime: &[u8],
-    entity: &[u8],
-    signature: &[u8],
-    digest: SmimeDigest,
-) -> Result<Vec<u8>, SmimeFailure> {
-    let (headers, _) = split_headers(mime)?;
+/// Headers repeated inside the encrypted entity (the protected-headers
+/// convention used by Thunderbird and other S/MIME clients).
+const PROTECTED_HEADERS: [&str; 5] = ["subject", "from", "to", "cc", "reply-to"];
+
+/// Builds the content entity that is encrypted (or signed then encrypted):
+/// its `Content-*` headers, the protected addressing/subject headers, and the
+/// body. `protected-headers="v1"` on Content-Type tells supporting clients
+/// that the repeated headers inside the encryption are authoritative.
+pub(crate) fn protected_entity(mime: &[u8]) -> Result<Vec<u8>, SmimeFailure> {
+    let (headers, body) = split_headers(mime)?;
+    let mut entity = Vec::new();
+    let mut marked = false;
+    for header in headers
+        .iter()
+        .filter(|header| header.name.starts_with("content-"))
+    {
+        if header.name == "content-type" && !marked {
+            marked = true;
+            let trimmed = header.raw.strip_suffix(b"\r\n").unwrap_or(header.raw);
+            let trimmed = trimmed.strip_suffix(b"\n").unwrap_or(trimmed);
+            entity.extend_from_slice(trimmed);
+            entity.extend_from_slice(b"; protected-headers=\"v1\"\r\n");
+        } else {
+            entity.extend_from_slice(header.raw);
+            if !header.raw.ends_with(b"\r\n") {
+                entity.extend_from_slice(b"\r\n");
+            }
+        }
+    }
+    for name in PROTECTED_HEADERS {
+        for header in headers.iter().filter(|header| header.name == name) {
+            entity.extend_from_slice(header.raw);
+            if !header.raw.ends_with(b"\r\n") {
+                entity.extend_from_slice(b"\r\n");
+            }
+        }
+    }
+    entity.extend_from_slice(b"\r\n");
+    entity.extend_from_slice(body);
+    Ok(entity)
+}
+
+/// The `multipart/signed` MIME entity without outer message headers: what a
+/// recipient decrypts inside an EnvelopedData payload.
+pub(crate) fn signed_part(entity: &[u8], signature: &[u8], digest: SmimeDigest) -> Vec<u8> {
     let boundary = boundary(entity);
-    let mut out = outer_headers(&headers, false);
+    let mut out = Vec::new();
     append_header(
         &mut out,
         "Content-Type",
@@ -202,10 +240,23 @@ pub(crate) fn sign(
     out.extend_from_slice(format!("\r\n--{boundary}\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"smime.p7s\"\r\n\r\n").as_bytes());
     out.extend_from_slice(encode_base64(signature).as_bytes());
     out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    out
+}
+
+/// Wraps an already-signed MIME entity in a detached CMS signature part.
+pub(crate) fn sign(
+    mime: &[u8],
+    entity: &[u8],
+    signature: &[u8],
+    digest: SmimeDigest,
+) -> Result<Vec<u8>, SmimeFailure> {
+    let (headers, _) = split_headers(mime)?;
+    let mut out = outer_headers(&headers);
+    out.extend_from_slice(&signed_part(entity, signature, digest));
     Ok(out)
 }
 
-/// Encrypts a complete MIME entity to CMS EnvelopedData.
+/// Wraps a CMS EnvelopedData payload in an `application/pkcs7-mime` message.
 pub(crate) fn encrypt(
     mime: &[u8],
     encrypted: &[u8],
@@ -216,7 +267,7 @@ pub(crate) fn encrypt(
         SmimeCipher::Aes128Cbc => "aes-128-cbc",
         SmimeCipher::Aes256Cbc => "aes-256-cbc",
     };
-    let mut out = outer_headers(&headers, true);
+    let mut out = outer_headers(&headers);
     append_header(
         &mut out,
         "Content-Type",
@@ -274,6 +325,34 @@ fn multipart_parts(body: &[u8], boundary: &str) -> Result<Vec<Vec<u8>>, SmimeFai
         parts.push(part.to_vec());
     }
     Ok(parts)
+}
+
+/// Header-only S/MIME detection for legacy cached messages whose
+/// `message_parts` rows predate storing protocol parts. Reads only the top
+/// level Content-Type header, never the full MIME tree.
+pub(crate) fn is_protected_headers(raw: &[u8]) -> bool {
+    let Ok((headers, _)) = split_headers(raw) else {
+        return false;
+    };
+    let Some(header) = headers.iter().find(|header| header.name == "content-type") else {
+        return false;
+    };
+    let value = String::from_utf8_lossy(header.raw);
+    let Some((_, value)) = value.split_once(':') else {
+        return false;
+    };
+    let normalized = value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    normalized.starts_with("application/pkcs7-mime")
+        || normalized.starts_with("application/x-pkcs7-mime")
+        || (normalized.starts_with("multipart/signed")
+            && parameter(&headers, "content-type", "protocol").is_some_and(|protocol| {
+                protocol.eq_ignore_ascii_case("application/pkcs7-signature")
+                    || protocol.eq_ignore_ascii_case("application/x-pkcs7-signature")
+            }))
 }
 
 /// Recognizes the two RFC 5751 top-level forms. No recursive MIME traversal is
@@ -336,6 +415,15 @@ pub(crate) fn subject(raw: &[u8]) -> Option<String> {
         .parse(raw)?
         .subject()
         .map(str::to_owned)
+}
+
+/// Subject from protected headers inside a decrypted signed entity when the
+/// outer decrypted Content-Type is `multipart/signed`.
+pub(crate) fn protected_subject(raw: &[u8]) -> Option<String> {
+    match find_protected(raw) {
+        Ok(Some(ProtectedPart::Signed { content, .. })) => subject(&content),
+        _ => None,
+    }
 }
 
 pub(crate) fn decoded_mime_summary(raw: &[u8]) -> Result<(String, u32), SmimeFailure> {

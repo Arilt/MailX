@@ -270,11 +270,12 @@ impl SendBuild {
                 .parts
                 .iter()
                 .filter(|part| !part.is_inline)
-                // A signature is not one of the user's attachments.
+                // Signatures and S/MIME CMS parts are not user attachments.
                 .filter(|part| {
                     !part
                         .mime_type
                         .eq_ignore_ascii_case("application/pgp-signature")
+                        && !crate::smime::is_protocol_mime(&part.mime_type)
                 })
                 .count(),
             _ => attachments.len(),

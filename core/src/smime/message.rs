@@ -77,7 +77,7 @@ pub(crate) fn decrypt(
     Ok(SmimeMessageResult::Decrypted {
         message: SmimeDecryptedMessage {
             raw_mime_base64: STANDARD.encode(&plaintext),
-            subject: mime::subject(&plaintext),
+            subject: mime::subject(&plaintext).or_else(|| mime::protected_subject(&plaintext)),
             text,
             html: rendered.sanitized_html,
             attachments,

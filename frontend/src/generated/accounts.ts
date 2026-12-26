@@ -61,7 +61,16 @@ export type SmimeComposeStatus = { senderIdentityId: string | null, recipients: 
 
 export type SmimeRecipientStatus = { address: string, certificateId: string | null, canEncrypt: boolean, };
 
-export type SmimeSignatureInfo = { fingerprintSha256: string, subject: string, issuer: string, emailAddresses: Array<string>, signingTime: string | null, digestAlgorithm: string, };
+export type SmimeSignatureInfo = { fingerprintSha256: string, subject: string, issuer: string, emailAddresses: Array<string>, signingTime: string | null, digestAlgorithm: string,
+/**
+ * Validity window of the signer certificate, RFC 3339 in UTC.
+ */
+notBefore: string, notAfter: string,
+/**
+ * Public signer certificate (PEM). Safe to display, copy or import as a
+ * recipient certificate; never contains a private key.
+ */
+certificatePem: string, };
 
 export type SmimeSignatureStatus = { "status": "unsigned" } | { "status": "valid", signer: SmimeSignatureInfo, } | { "status": "expired", signer: SmimeSignatureInfo, } | { "status": "untrusted", signer: SmimeSignatureInfo, } | { "status": "invalidPurpose", signer: SmimeSignatureInfo, } | { "status": "invalid" } | { "status": "unsupported" };
 

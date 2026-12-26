@@ -158,12 +158,9 @@ pub(crate) fn render_stored(
             continue;
         }
         let mime_type = mime_type(entity.part);
-        // `smime.p7s`/`smime.p7m` are protocol transport parts, not user
-        // attachments: leave them out of rendered parts so attachment counts,
-        // lists and archives cannot leak them.
-        if crate::smime::is_protocol_mime(&mime_type) {
-            continue;
-        }
+        // `smime.p7s`/`smime.p7m` stay in the internal part list so cached mail
+        // can still be recognized as S/MIME protected; every user-facing
+        // attachment listing and export filters protocol MIME types below.
         let content_id = entity.part.content_id().map(normalize_cid);
         let filename = part_filename(entity.part, &mime_type);
         references.push(html::PartReference {

@@ -373,11 +373,13 @@ fn s_mime_protocol_parts_are_never_listed_or_exported_as_attachments() {
     );
     let rendered = render(&raw, "owner").unwrap();
     assert_eq!(rendered.plain_text.as_deref(), Some("hello"));
+    // Protocol parts remain in the internal list (so the message is still
+    // recognized as S/MIME protected) but never in attachment surfaces.
     assert!(
         rendered
             .parts
             .iter()
-            .all(|part| !part.mime_type.contains("pkcs7")),
+            .any(|part| part.mime_type.contains("pkcs7")),
         "{:?}",
         rendered
             .parts

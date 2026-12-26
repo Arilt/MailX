@@ -456,9 +456,10 @@ pub(crate) fn seal_private_key(
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>(),
     );
-    let document = key
-        .to_pkcs8()
-        .map_err(|_| SmimeFailure::CertificateInvalid)?;
+    let document = Zeroizing::new(
+        key.to_pkcs8()
+            .map_err(|_| SmimeFailure::CertificateInvalid)?,
+    );
     let info =
         pkcs8::PrivateKeyInfo::from_der(&document).map_err(|_| SmimeFailure::CertificateInvalid)?;
     let encrypted = info

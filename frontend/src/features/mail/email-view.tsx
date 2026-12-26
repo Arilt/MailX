@@ -681,7 +681,7 @@ function EmailCardContent({
                     return (
                       <FailureBoundary area="smime" onFailure={report} resetKey={summary.id} fallback={() => body}>
                         <div className="flex flex-col gap-2">
-                          <div className="px-4"><SignatureStatus signature={smimeMessage.signature} /></div>
+                          <div className="px-4"><SignatureStatus signature={smimeMessage.signature} client={props.client} /></div>
                           <SmimeDecryptedBody client={props.client} emailId={summary.id} text={smimeMessage.text} html={smimeMessage.html} attachments={smimeMessage.attachments} subject={smimeMessage.subject} />
                         </div>
                       </FailureBoundary>
@@ -699,7 +699,7 @@ function EmailCardContent({
                       {looksSmime(email) && (
                         <div className="px-4 empty:hidden">
                           <FailureBoundary area="smime" onFailure={report} resetKey={summary.id}>
-                            <SmimeNotice query={smime} />
+                            <SmimeNotice query={smime} client={props.client} />
                           </FailureBoundary>
                         </div>
                       )}

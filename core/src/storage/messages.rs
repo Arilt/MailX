@@ -2121,11 +2121,17 @@ impl Storage {
             } else {
                 let (body, sha256, raw_size) =
                     stored.ok_or_else(|| AppError::new(ErrorCode::StorageIncompatible))?;
+                let prefix = u64::try_from(raw_size).ok().and_then(|size| {
+                    self.blobs.read_header_prefix(
+                        &super::bodies::StoredBlob {
+                            sha256: sha256.clone(),
+                            size,
+                        },
+                        65_536,
+                    )
+                });
                 if list_unsubscribe.is_none()
-                    && let Ok(size) = u64::try_from(raw_size)
-                    && let Some(prefix) = self
-                        .blobs
-                        .read_header_prefix(&super::bodies::StoredBlob { sha256, size }, 65_536)
+                    && let Some(prefix) = prefix.as_deref()
                 {
                     if !allow_write_repair {
                         return Ok(None);
@@ -2140,7 +2146,7 @@ impl Storage {
                                 .position(|w| w == b"\n\n")
                                 .map(|p| &prefix[..p + 2])
                         })
-                        .unwrap_or(&prefix);
+                        .unwrap_or(prefix);
                     let extracted = mail_parser::MessageParser::default()
                         .parse_headers(header_slice)
                         .and_then(|parsed_headers| {
@@ -2160,7 +2166,11 @@ impl Storage {
                      WHERE message_id = ?1 ORDER BY part_index",
                 )?;
                 let mut attachments = Vec::new();
-                let mut smime_protected = false;
+                // Legacy caches stored no protocol rows in `message_parts`, so
+                // also detect the top-level CMS Content-Type from the raw copy.
+                let mut smime_protected = prefix
+                    .as_deref()
+                    .is_some_and(crate::smime::mime::is_protected_headers);
                 let mut rows = statement.query([id])?;
                 while let Some(row) = rows.next()? {
                     let index: i64 = row.get(0)?;
