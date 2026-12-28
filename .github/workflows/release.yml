@@ -106,22 +106,12 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          # macOS 26 and later give apps the current window frame and traffic
-          # lights only when they are built with SDK 26 or later; the default
-          # Xcode on these images provides it, and a later step checks it.
-          - { name: macos-arm64, os: macos-26 }
-          # Intel runner label: confirm it still exists when the matrix changes.
-          - { name: macos-x64, os: macos-26-intel }
+          # TEST ONLY: fork has no signing secrets; build unsigned Windows x64.
           - { name: windows-x64, os: windows-2025 }
-          # A Windows 11 client on ARM64; builds natively for aarch64-pc-windows-msvc.
-          - { name: windows-arm64, os: windows-11-arm }
-          # Both Linux runners build natively inside an Ubuntu 22.04 (glibc 2.35) container.
-          - { name: linux-x64, os: ubuntu-24.04 }
-          - { name: linux-arm64, os: ubuntu-24.04-arm }
     runs-on: ${{ matrix.os }}
     # The updater signing key lives in this environment's secrets; a fork or a
     # pull request never reaches it.
-    environment: release
+    # TEST ONLY: no release environment/secrets in fork.
     # Notarization waits on Apple's queue, which is outside this workflow's
     # control: the first signed run spent 45 minutes there after a build of
     # about 15. An unsigned build needed well under 60, so the ceiling leaves
@@ -129,8 +119,6 @@ jobs:
     timeout-minutes: 90
     env:
       APPIMAGE_EXTRACT_AND_RUN: "1"
-      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v7
       # rustup reads rust-toolchain.toml and installs the pinned toolchain.
@@ -178,7 +166,7 @@ jobs:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
         run: bun run tauri build
-      - run: bun run tauri build
+      - run: bun run tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'
         if: runner.os == 'Windows'
       # The NSIS stub is always x86; the app and the MCP sidecar it installs must
       # match the platform, so an ARM64 installer never carries x64 programs.
